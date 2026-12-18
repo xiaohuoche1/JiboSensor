@@ -3,9 +3,6 @@
 // 为什么必须在 CI 里跑：白名单的四种组合只要有一种判反，就会出现
 // "应该屏蔽的没屏蔽" 或 "全被屏蔽"，静态审查看不出来。
 // 这里用真实的 CFPreferences 写入/读出，直接调 SSProcessAllowed()。
-//
-// 编译：xcrun clang -fobjc-arc -framework Foundation -framework CoreFoundation
-//        -Isrc tests/test_whitelist_runtime.m src/SSConfig.m -o /tmp/t && /tmp/t
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import "SSShared.h"
@@ -17,7 +14,6 @@ static void ck(const char *name, BOOL ok) {
     else    { g_fail++; printf("FAIL  %s\n", name); }
 }
 
-// 测试辅助：直接写偏好（模拟设置页行为）
 static void set_bool(const char *key, BOOL v) {
     CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
     CFPreferencesSetAppValue(k, v ? kCFBooleanTrue : kCFBooleanFalse, CFSTR(SS_DOMAIN));
@@ -72,12 +68,25 @@ int main(void) {
         sync_prefs();
         ck("自己不在名单里时返回 NO", SSProcessAllowed() == NO);
 
-        // ---- 5) 名单去重与非法项过滤 ----
+        // ---- 5) 去重与非法项过滤（先诊断存储层行为）----
         clear_all();
-        set_apps(@[@"com.a", @"com.a", @"", [NSNumber numberWithInt:1], @"com.b"]);
+        NSArray *raw = @[@"com.a", @"com.a", @"", [NSNumber numberWithInt:1], @"com.b"];
+        set_apps(raw);
+        sync_prefs();
+        CFPropertyListRef stored = CFPreferencesCopyAppValue(CFSTR("ss.apps"),
+                                                             CFSTR(SS_DOMAIN));
+        printf("stored class = %s\n",
+               stored ? class_getName(object_getClass((__bridge id)stored)) : "(null)");
+        printf("stored = %s\n", [[(__bridge id)stored description] UTF8String] ?: "(null)");
+        if (stored) CFRelease(stored);
+
         NSArray *read = SSReadAppList();
-        ck("非法项被过滤后只剩 2 项", [read count] == 2);
+        printf("read count = %lu -> %s\n", (unsigned long)read.count,
+               [[read description] UTF8String] ?: "(null)");
+        ck("非法项与重复项被过滤后只剩 2 项", read.count == 2);
         ck("丢弃空串", ![read containsObject:@""]);
+        ck("丢弃数字项", ![read containsObject:@1]);
+        ck("合法的两项仍在", [read containsObject:@"com.a"] && [read containsObject:@"com.b"]);
 
         // ---- 6) 空串不会误命中 ----
         clear_all();
