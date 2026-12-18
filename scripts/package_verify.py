@@ -4,13 +4,17 @@
 用法: python3 scripts/package_verify.py <scheme> <deb> <repo-root>
 scheme: rootless | roothide
 
-判定原则：
-  * 只把"真正的交付约束"当硬性失败项。
-  * 签名校验的目标是可执行文件（dylib / bundle 内可执行体），
-    而不是要求 Theos 交付一个带 _CodeSignature 的 Apple 式资源包 —— 那不是
-    越狱插件的交付形态，硬套只会得到假失败。
-  * 反过来，对真正能导致启动崩溃的结构性问题（execSegLimit=0 使 __TEXT
-    被 dyld 降为不可执行）做硬性检查。
+判定原则（为什么这样定）：
+  * 硬性失败项只放"真正会导致装不上/崩溃/功能全失效"的问题。
+  * 签名校验对象是**可执行文件**（dylib、bundle 内可执行体）。越狱插件的
+    设置 bundle 由 Theos 交付，本身不含 Apple 式 _CodeSignature 资源清单；
+    在 bundle 目录上下文中验签会得到
+      "code has no resources but signature indicates they must be present"
+    这是校验上下文不匹配，不是签名损坏。因此改为：
+      1) 单独对可执行体验签；
+      2) 用自写解析器直接读 CodeDirectory，检查 execSegLimit 等关键字段。
+  * 反过来加严真正致命的结构项：__TEXT initprot 必须含执行位
+    （签名无效时 dyld4 会把它降为 r--，构造函数一跑就 SIGBUS）。
 """
 import json
 import os
@@ -20,6 +24,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import macho_sig  # noqa: E402
 
 
 def run(cmd, **kw):
@@ -39,30 +46,36 @@ class Result:
         print(('PASS  ' if ok else 'FAIL  ') + name + (('  | ' + detail) if detail else ''))
 
 
-def cd_summary(binary):
-    """解析 CodeDirectory，检查 execSegLimit / execSegFlags / nCodeSlots。
-
-    用 codesign -dvvv 的输出行即可拿到 Execution header：
-      CDHash=..., flags=0x2(adhoc), CodeDirectory v=20400 size=..., hashes=..., 
-      CandidateCDHash sha256=..., Executable Segment: slice base=0x0 limit=0x8000 
-    不同 Xcode 版本措辞可能不同，因此这里做宽松匹配，且缺失时不计失败。
-    """
-    rc, out, err = run(['codesign', '-dvvv', binary])
+def verify_executable(r, label, path, want_arches=('arm64', 'arm64e')):
+    """对一个可执行 Mach-O 做结构 + 签名校验"""
+    info = macho_sig.parse(path)
+    r.check('%s 含 arm64 与 arm64e 双切片' % label,
+            set(want_arches) <= set(info.keys()), str(list(info.keys())))
+    for arch, d in info.items():
+        r.check('%s[%s] __TEXT initprot 含执行位 r-x' % (label, arch),
+                d['text_initprot'] is not None and (d['text_initprot'] & 0x4) != 0,
+                'initprot=%s' % d['text_initprot'])
+        cd = d.get('cd')
+        r.check('%s[%s] 存在 CodeDirectory' % (label, arch), cd is not None)
+        if not cd:
+            continue
+        r.check('%s[%s] CodeDirectory 版本 >= 0x20400' % (label, arch),
+                int(cd['version'], 16) >= 0x20400, cd['version'])
+        r.check('%s[%s] nCodeSlots > 0' % (label, arch), cd['n_code'] > 0, str(cd['n_code']))
+        if 'exec_seg_limit' in cd:
+            # 致命项：limit=0 会让 dyld4 判定该 image 无可执行代码
+            r.check('%s[%s] execSegLimit 非 0' % (label, arch),
+                    cd['exec_seg_limit'] > 0, hex(cd['exec_seg_limit']))
+            r.check('%s[%s] execSegBase 为 0（__TEXT 起始）' % (label, arch),
+                    cd['exec_seg_base'] == 0, hex(cd['exec_seg_base']))
+    rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', path])
+    r.check('%s codesign --verify --strict 通过' % label, rc == 0,
+            ((err or out).strip().splitlines() or [''])[-1])
+    rc, out, err = run(['codesign', '-dvv', path])
     blob = out + err
-    info = {}
-    m = re.search(r'CodeDirectory v=([0-9a-fx]+)', blob)
-    if m:
-        info['cd_version'] = m.group(1)
-    m = re.search(r'hashes=(\d+)\+(\d+)', blob)
-    if m:
-        info['n_code_slots'] = int(m.group(1))
-    # Xcode 15+ 输出形如：Executable Segment: <index> ... limit=0x8000
-    m = re.search(r'Executable Segment:.*?limit=0x([0-9a-fA-F]+)', blob, re.S)
-    if m:
-        info['exec_seg_limit'] = int(m.group(1), 16)
-    m = re.search(r'Signature size=(\d+)', blob)
-    if m:
-        info['sig_size'] = int(m.group(1))
+    m = re.search(r'Identifier=(\S+)', blob)
+    r.check('%s 签名标识符可读' % label, rc == 0 and m is not None,
+            m.group(1) if m else '')
     return info
 
 
@@ -71,7 +84,6 @@ def main():
         print(__doc__)
         return 2
     scheme = sys.argv[1]
-    # 必须先转绝对路径：解包时 cwd 会切到临时目录，相对路径会失效
     deb = os.path.abspath(sys.argv[2])
     r = Result()
     tmp = tempfile.mkdtemp(prefix='ssverify-')
@@ -139,6 +151,8 @@ def main():
     if scheme == 'rootless':
         prefix = 'var/jb/'
         r.check('rootless 布局在 /var/jb 下', os.path.isdir(os.path.join(data_dir, 'var/jb')))
+        r.check('rootless 未污染根 /Library',
+                not os.path.isdir(os.path.join(data_dir, 'Library')))
     else:
         prefix = ''
         r.check('roothide 布局不带 /var/jb 前缀',
@@ -162,16 +176,13 @@ def main():
             f = plistlib.load(open(filt, 'rb'))
             bundles = f.get('Filter', {}).get('Bundles', [])
             r.check('过滤规则含 com.apple.UIKit', 'com.apple.UIKit' in bundles, str(bundles))
+            r.check('过滤规则含 com.apple.springboard',
+                    'com.apple.springboard' in bundles, str(bundles))
         except Exception as e:
             r.check('过滤 plist 可解析', False, str(e))
 
-    # ---------- Mach-O ----------
+    # ---------- 主 dylib ----------
     if tweak:
-        rc, out, _ = run(['lipo', '-archs', tweak])
-        archs = out.split()
-        r.check('主 dylib 含 arm64 切片', 'arm64' in archs, out.strip())
-        r.check('主 dylib 含 arm64e 切片', 'arm64e' in archs, out.strip())
-
         rc, out, _ = run(['otool', '-l', tweak])
         r.check('含 LC_DYLD_CHAINED_FIXUPS', 'LC_DYLD_CHAINED_FIXUPS' in out)
         minos = re.findall(r'minos\s+([0-9.]+)', out)
@@ -192,34 +203,13 @@ def main():
         raw = open(tweak, 'rb').read()
         for s in (b'local.jibo.sensor', b'startGyroUpdatesToQueue:withHandler:',
                   b'startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:',
-                  b'isGyroAvailable', b'stopGyroUpdates', b'queryActivityStartingFromDate:'):
-            r.check('二进制含字符串 %s' % s.decode(), s in raw)
+                  b'isGyroAvailable', b'stopGyroUpdates', b'queryActivityStartingFromDate:',
+                  b'CMHeadphoneMotionManager', b'ss.springboard'):
+            r.check('二进制含 %s' % s.decode(), s in raw)
 
-        rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', tweak])
-        r.check('主 dylib codesign --verify --strict 通过', rc == 0,
-                ((err or out).strip().splitlines() or [''])[-1])
-
-        info = cd_summary(tweak)
-        print('cd: %s' % json.dumps(info, ensure_ascii=False))
-        r.check('CodeDirectory 版本 >= 0x20400',
-                'cd_version' in info and int(info['cd_version'], 16) >= 0x20400,
-                info.get('cd_version', '?'))
-        r.check('代码页数 > 0', info.get('n_code_slots', 0) > 0, str(info.get('n_code_slots')))
-        # 致命项：execSegLimit=0 会让 dyld4 把 __TEXT 的 initprot 降为 r--，
-        # 构造函数一执行就 SIGBUS（KERN_PROTECTION_FAILURE）。能解析到就必须非 0。
-        if 'exec_seg_limit' in info:
-            r.check('execSegLimit 非 0（否则 __TEXT 会被判不可执行）',
-                    info['exec_seg_limit'] > 0, hex(info['exec_seg_limit']))
-
-        # Mach-O 内 __TEXT 段的 initprot 必须含执行位
-        rc, out3, _ = run(['otool', '-l', tweak])
-        prot_ok = True
-        for seg, init in zip(re.findall(r'segname (\S+)', out3),
-                             re.findall(r'initprot (0x[0-9a-f]+)', out3)):
-            if seg == '__TEXT':
-                prot_ok = (int(init, 16) & 0x4) != 0
-                print('__TEXT initprot=%s' % init)
-        r.check('__TEXT initprot 含执行位 (r-x)', prot_ok)
+        info = verify_executable(r, '主 dylib', tweak)
+        print('cd: ' + json.dumps({a: (d.get('cd') or {}) for a, d in info.items()},
+                                  ensure_ascii=False))
 
     # ---------- 设置 bundle ----------
     bundle = find(prefix + 'Library/PreferenceBundles/JBSensorPrefs.bundle')
@@ -244,7 +234,6 @@ def main():
             for want in ('ss.enabled', 'ss.gyro', 'ss.accel', 'ss.mag', 'ss.motion',
                          'ss.altimeter', 'ss.pedometer', 'ss.activity', 'ss.springboard'):
                 r.check('Root.plist 含键 %s' % want, want in keys)
-            # 每个开关都必须绑定 get/set，否则设置页会静默不保存
             bad = [i.get('key') for i in switches
                    if i.get('get') != 'readPreferenceValue:'
                    or i.get('set') != 'setPreferenceValue:specifier:']
@@ -256,25 +245,18 @@ def main():
 
         exe = os.path.join(bundle, 'JBSensorPrefs')
         if os.path.exists(exe):
-            rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', exe])
-            r.check('设置页二进制严格验签通过', rc == 0,
-                    ((err or out).strip().splitlines() or [''])[-1])
-            rc, out, _ = run(['lipo', '-archs', exe])
-            r.check('设置页二进制含 arm64 与 arm64e',
-                    {'arm64', 'arm64e'} <= set(out.split()), out.strip())
-            # 设置页必须只依赖动态查找，不得链接 Preferences 框架本体
+            verify_executable(r, '设置页二进制', exe)
             rc, out, _ = run(['otool', '-L', exe])
             r.check('设置页未链接 Preferences 框架',
                     'Preferences.framework' not in out,
                     ' / '.join(l.split('(')[0].strip() for l in out.splitlines()[1:6]))
             rc, out, _ = run(['nm', '-u', exe])
-            r.check('设置页确实动态引用 PSListController',
-                    'OBJC_CLASS_$_PSListController' in out or 'PSListController' in out,
-                    'dyn lookup ok')
-            i2 = cd_summary(exe)
-            if 'exec_seg_limit' in i2:
-                r.check('设置页 execSegLimit 非 0', i2['exec_seg_limit'] > 0,
-                        hex(i2['exec_seg_limit']))
+            r.check('设置页动态引用 PSListController（由 Preferences 进程解析）',
+                    'PSListController' in out)
+            raw = open(exe, 'rb').read()
+            for s in (b'SSRootListController', b'readPreferenceValue:',
+                      b'setPreferenceValue:specifier:', b'ss.gyro', b'resetSettings'):
+                r.check('设置页二进制含 %s' % s.decode(), s in raw)
         else:
             r.check('设置页二进制存在', False)
 
@@ -301,6 +283,7 @@ def main():
                     str(e.get('bundle')))
             r.check('PreferenceLoader detail 类一致',
                     e.get('detail') == 'SSRootListController', str(e.get('detail')))
+            r.check('PreferenceLoader isController 为真', e.get('isController') is True)
         except Exception as e:
             r.check('PreferenceLoader 可解析', False, str(e))
 
