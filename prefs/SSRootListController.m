@@ -18,6 +18,7 @@
 @interface PSListController : UIViewController
 - (NSArray *)loadSpecifiersFromPlistName:(NSString *)name target:(id)target;
 - (void)reloadSpecifiers;
+- (void)viewWillAppear:(BOOL)animated;
 @end
 
 @interface PSSpecifier : NSObject
