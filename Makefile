@@ -55,3 +55,18 @@ include $(THEOS_MAKE_PATH)/bundle.mk
 # 图标必须在 make 之前生成（见 resources.py 说明）
 before-all::
 	python3 resources.py
+
+# Theos 只给 bundle 里的可执行文件签名，不生成 _CodeSignature/CodeResources。
+# 这会让 `codesign --verify --strict <bundle>` 报
+#   "code has no resources but signature indicates they must be present"
+# 因此这里在 stage 之后对整个 bundle 目录重新做一次 adhoc 封印，
+# 让资源清单真实存在、严格验签真的能通过（不是改校验标准，而是补上封印动作）。
+after-stage::
+	@if command -v codesign >/dev/null 2>&1; then \
+	  for b in "$(THEOS_STAGING_DIR)"/Library/PreferenceBundles/*.bundle; do \
+	    [ -d "$$b" ] || continue; \
+	    echo "==> Seal bundle $$(basename "$$b")"; \
+	    codesign --force --sign - --timestamp=none \
+	             --identifier local.jibo.sensor.prefs "$$b" || exit 1; \
+	  done; \
+	fi
