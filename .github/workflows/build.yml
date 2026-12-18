@@ -46,23 +46,45 @@ jobs:
           mkdir -p "$THEOS/sdks"
           ln -sfn "$SDK_PATH" "$THEOS/sdks/iPhoneOS${SDK_VER}.sdk"
           echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "SDK_VER=$SDK_VER" >> "$GITHUB_ENV"
           { sw_vers; xcodebuild -version; xcrun clang --version; echo "SDK $SDK_VER";
             git -C "$THEOS" rev-parse HEAD; } | tee dist/toolchain.txt
 
       - name: 无根包
         run: |
-          set -euo pipefail
+          set -uo pipefail
           rm -rf packages
-          make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0 2>&1 | tee dist/rootless-build.log
+          if ! make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0 \
+                 TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/rootless-build.log; then
+            echo "=== build failed, emitting annotations ==="
+            grep -nE "error:|Error |No such file|No rule|undefined|ld: " dist/rootless-build.log \
+              | head -6 | sed 's/%/%25/g' | while IFS= read -r l; do
+                echo "::error::${l:0:380}"
+              done
+            tail -5 dist/rootless-build.log | sed 's/%/%25/g' | while IFS= read -r l; do
+              echo "::notice::TAIL ${l:0:380}"
+            done
+            exit 1
+          fi
           DEB=$(ls packages/*.deb)
           python3 scripts/package_verify.py rootless "$DEB" . 2>&1 | tee dist/rootless-verification.log
           cp "$DEB" dist/JiboSensor_0.1.0_rootless.deb
 
       - name: 隐根包
         run: |
-          set -euo pipefail
+          set -uo pipefail
           rm -rf packages .theos
-          make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0 2>&1 | tee dist/roothide-build.log
+          if ! make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0 \
+                 TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/roothide-build.log; then
+            grep -nE "error:|Error |No such file|No rule|undefined|ld: " dist/roothide-build.log \
+              | head -6 | sed 's/%/%25/g' | while IFS= read -r l; do
+                echo "::error::${l:0:380}"
+              done
+            tail -5 dist/roothide-build.log | sed 's/%/%25/g' | while IFS= read -r l; do
+              echo "::notice::TAIL ${l:0:380}"
+            done
+            exit 1
+          fi
           DEB=$(ls packages/*.deb)
           python3 scripts/package_verify.py roothide "$DEB" . 2>&1 | tee dist/roothide-verification.log
           cp "$DEB" dist/JiboSensor_0.1.0_roothide.deb
