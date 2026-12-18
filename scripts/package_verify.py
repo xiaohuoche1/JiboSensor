@@ -6,11 +6,16 @@ scheme: rootless | roothide
 
 判定原则：
   * 硬性失败项只放"真正会导致装不上/崩溃/功能全失效"的问题。
-  * 签名校验对象是**可执行文件**本身。越狱插件的设置 bundle 由 Theos 交付，
-    不含 Apple 式 _CodeSignature 资源清单；直接在 bundle 目录上下文里验签会得到
-      "code has no resources but signature indicates they must be present"
-    这是校验上下文错配，不是签名损坏。因此把可执行体复制到干净临时目录后
-    再做 codesign --verify --strict。
+  * 架构期望按 scheme 区分：
+      rootless（iphoneos-arm64）  交付 arm64 切片，arm64e 设备向后兼容加载
+      roothide（iphoneos-arm64e） 交付 arm64e 切片
+    期望集弄错会把正确产物判成失败。
+  * 对 arm64e 切片额外检查 PAC 指令：被标成 arm64e 却没有 pacibsp/autibsp
+    这类指令的切片不是真正的 arm64e 编译产物，A12+ 上必崩。
+  * 签名校验对象是可执行文件本身。bundle 内就地验签会把父 bundle 的资源
+    清单算进来（Theos 交付的 bundle 无 _CodeSignature），报
+    "code has no resources but signature indicates they must be present"。
+    这是上下文错配，故复制到干净目录后再严格验签。
   * 反向加严真正致命的结构项：__TEXT initprot 必须含执行位
     （签名无效时 dyld4 会把它降为 r--，构造函数一跑就 SIGBUS）。
 """
@@ -45,10 +50,28 @@ class Result:
         print(('PASS  ' if ok else 'FAIL  ') + name + (('  | ' + detail) if detail else ''))
 
 
-def verify_executable(r, label, path, want_arches=('arm64', 'arm64e')):
+def pac_count(path, arch):
+    """统计该切片里的 PAC 指令数（pacibsp / autibsp / paciza ...）。
+
+    为什么必查：arm64e 的 ABI 要求函数序言/尾声用 PAC 指令做指针认证。
+    若切片被标成 arm64e 却没有任何 PAC 指令，说明它不是真正的 arm64e 编译产物
+    （例如把 arm64 代码改头冒充），在 A12+ 设备上必崩。
+    """
+    rc, out, err = run(['llvm-objdump', '-d', '--arch=' + arch, path])
+    if rc != 0 or not out:
+        rc, out, err = run(['otool', '-tvV', '-arch', arch, path])
+    blob = out + err
+    pat = r'\b(pacibsp|paciasp|autibsp|autiasp|paciza|pacizb|autiza|autizb|xpaci|xpacd|retab)\b'
+    return len(re.findall(pat, blob))
+
+
+def verify_executable(r, label, path, want_arches):
+    """对一个可执行 Mach-O 做结构 + 签名校验"""
     info = macho_sig.parse(path)
-    r.check('%s 含 arm64 与 arm64e 双切片' % label,
-            set(want_arches) <= set(info.keys()), str(list(info.keys())))
+    missing = [a for a in want_arches if a not in info]
+    r.check('%s 含期望架构 %s' % (label, '+'.join(want_arches)),
+            not missing, '实际=%s 缺失=%s' % (list(info.keys()), missing))
+
     for arch, d in info.items():
         r.check('%s[%s] __TEXT initprot 含执行位 r-x' % (label, arch),
                 d['text_initprot'] is not None and (d['text_initprot'] & 0x4) != 0,
@@ -61,11 +84,14 @@ def verify_executable(r, label, path, want_arches=('arm64', 'arm64e')):
                 int(cd['version'], 16) >= 0x20400, cd['version'])
         r.check('%s[%s] nCodeSlots > 0' % (label, arch), cd['n_code'] > 0, str(cd['n_code']))
         if 'exec_seg_limit' in cd:
-            # 致命项：limit=0 会让 dyld4 判定该 image 无可执行代码
             r.check('%s[%s] execSegLimit 非 0' % (label, arch),
                     cd['exec_seg_limit'] > 0, hex(cd['exec_seg_limit']))
             r.check('%s[%s] execSegBase 为 0（__TEXT 起始）' % (label, arch),
                     cd['exec_seg_base'] == 0, hex(cd['exec_seg_base']))
+        if arch == 'arm64e':
+            n = pac_count(path, arch)
+            r.check('%s[arm64e] 含 PAC 指令（否则 A12+ 会崩）' % label, n > 0,
+                    'pac指令数=%d' % n)
 
     staging = os.path.join(tempfile.mkdtemp(prefix='ssvfy-exe-'), os.path.basename(path))
     shutil.copy2(path, staging)
@@ -208,7 +234,8 @@ def main():
                   b'CMHeadphoneMotionManager', b'ss.springboard'):
             r.check('二进制含 %s' % s.decode(), s in raw)
 
-        info = verify_executable(r, '主 dylib', tweak)
+        want = ('arm64e',) if scheme == 'roothide' else ('arm64',)
+        info = verify_executable(r, '主 dylib', tweak, want)
         print('cd: ' + json.dumps({a: (d.get('cd') or {}) for a, d in info.items()},
                                   ensure_ascii=False))
 
@@ -232,9 +259,9 @@ def main():
             switches = [i for i in rp.get('items', []) if i.get('cell') == 'PSSwitchCell']
             r.check('Root.plist 含 9 个开关', len(switches) == 9, 'got %d' % len(switches))
             keys = {i.get('key') for i in switches}
-            for want in ('ss.enabled', 'ss.gyro', 'ss.accel', 'ss.mag', 'ss.motion',
-                         'ss.altimeter', 'ss.pedometer', 'ss.activity', 'ss.springboard'):
-                r.check('Root.plist 含键 %s' % want, want in keys)
+            for want_key in ('ss.enabled', 'ss.gyro', 'ss.accel', 'ss.mag', 'ss.motion',
+                             'ss.altimeter', 'ss.pedometer', 'ss.activity', 'ss.springboard'):
+                r.check('Root.plist 含键 %s' % want_key, want_key in keys)
             bad = [i.get('key') for i in switches
                    if i.get('get') != 'readPreferenceValue:'
                    or i.get('set') != 'setPreferenceValue:specifier:']
@@ -246,7 +273,8 @@ def main():
 
         exe = os.path.join(bundle, 'JBSensorPrefs')
         if os.path.exists(exe):
-            verify_executable(r, '设置页二进制', exe)
+            want2 = ('arm64e',) if scheme == 'roothide' else ('arm64',)
+            verify_executable(r, '设置页二进制', exe, want2)
             rc, out, _ = run(['otool', '-L', exe])
             r.check('设置页未链接 Preferences 框架',
                     'Preferences.framework' not in out,
@@ -261,8 +289,8 @@ def main():
         else:
             r.check('设置页二进制存在', False)
 
-        for n, want in (('JiboSensorIcon.png', 29), ('JiboSensorIcon@2x.png', 58),
-                        ('JiboSensorIcon@3x.png', 87)):
+        for n, want_size in (('JiboSensorIcon.png', 29), ('JiboSensorIcon@2x.png', 58),
+                             ('JiboSensorIcon@3x.png', 87)):
             p = os.path.join(bundle, n)
             ok = os.path.exists(p)
             if ok:
@@ -270,8 +298,8 @@ def main():
                 ok = dd[:8] == b'\x89PNG\r\n\x1a\n'
                 if ok:
                     w, h = struct.unpack('>II', dd[16:24])
-                    ok = (w, h) == (want, want)
-            r.check('图标 %s 尺寸 %d' % (n, want), ok)
+                    ok = (w, h) == (want_size, want_size)
+            r.check('图标 %s 尺寸 %d' % (n, want_size), ok)
 
     # ---------- PreferenceLoader ----------
     pl = find(prefix + 'Library/PreferenceLoader/Preferences/JiboSensor.plist')
