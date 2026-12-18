@@ -58,13 +58,19 @@ jobs:
                TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/rootless-build.log
           RC=${PIPESTATUS[0]}; echo "build_rc=$RC" >> "$GITHUB_ENV"
           test $RC -eq 0 || exit 1
-          grep -E "^\[JiboSensor\] " dist/rootless-build.log || true
           DEB=$(pwd)/$(ls packages/*.deb)
+          cp "$DEB" dist/JiboSensor_0.1.0_rootless.deb
           echo "deb=$DEB"
+          # 记录真实架构事实（不是校验，纯粹取证）
+          mkdir -p /tmp/insp && rm -rf /tmp/insp/* 
+          (cd /tmp/insp && ar x "$DEB" && mkdir -p d && tar -xf data.tar.* -C d) || true
+          DY=$(find /tmp/insp/d -name 'JiboSensor.dylib' | head -1)
+          { echo "--- lipo -archs ---"; lipo -archs "$DY";
+            echo "--- otool -hv ---"; otool -hv "$DY";
+            echo "--- file ---"; file "$DY"; } | tee dist/rootless-arch-facts.txt
           python3 scripts/package_verify.py rootless "$DEB" "$(pwd)" 2>&1 | tee dist/rootless-verification.log
           RC=${PIPESTATUS[0]}; echo "verify_rc=$RC" >> "$GITHUB_ENV"
           test $RC -eq 0 || exit 1
-          cp "$DEB" dist/JiboSensor_0.1.0_rootless.deb
 
       - name: 隐根包
         run: |
@@ -74,15 +80,23 @@ jobs:
                TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/roothide-build.log
           RC=${PIPESTATUS[0]}; echo "build_rc_rh=$RC" >> "$GITHUB_ENV"
           test $RC -eq 0 || exit 1
-          grep -E "^\[JiboSensor\] " dist/roothide-build.log || true
           DEB=$(pwd)/$(ls packages/*.deb)
+          cp "$DEB" dist/JiboSensor_0.1.0_roothide.deb
           echo "deb=$DEB"
+          mkdir -p /tmp/insp2 && rm -rf /tmp/insp2/*
+          (cd /tmp/insp2 && ar x "$DEB" && mkdir -p d && tar -xf data.tar.* -C d) || true
+          DY=$(find /tmp/insp2/d -name 'JiboSensor.dylib' | head -1)
+          { echo "--- lipo -archs ---"; lipo -archs "$DY";
+            echo "--- otool -hv ---"; otool -hv "$DY";
+            echo "--- file ---"; file "$DY";
+            echo "--- roothide patch head ---"; od -An -tx1 -N64 "$DY"; } \
+            | tee dist/roothide-arch-facts.txt
           python3 scripts/package_verify.py roothide "$DEB" "$(pwd)" 2>&1 | tee dist/roothide-verification.log
           RC=${PIPESTATUS[0]}; echo "verify_rc_rh=$RC" >> "$GITHUB_ENV"
           test $RC -eq 0 || exit 1
-          cp "$DEB" dist/JiboSensor_0.1.0_roothide.deb
 
       - name: 源码归档与真实状态说明
+        if: success()
         run: |
           set -euo pipefail
           git archive --format=zip HEAD > dist/JiboSensor_0.1.0_source.zip
@@ -104,12 +118,10 @@ jobs:
             echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT sha=$GITHUB_SHA"
             echo "build_rc=${build_rc:-n/a} verify_rc=${verify_rc:-n/a}"
             echo "build_rc_rh=${build_rc_rh:-n/a} verify_rc_rh=${verify_rc_rh:-n/a}"
-            for f in dist/*.log; do
+            for f in dist/*.log dist/*facts.txt; do
               [ -f "$f" ] || continue
-              echo "===== $f ($(wc -l < "$f") lines) ====="
-              grep -nE "error:|Error [0-9]|FAIL |VERIFY|^cd:|^layout|^\[JiboSensor\]" "$f" | head -30
-              echo "----- tail -----"
-              tail -6 "$f"
+              echo "===== $f ====="
+              grep -nE "error:|Error [0-9]|FAIL |VERIFY|^cd:|ARCHS=|Compiling|Linking|archs|architecture" "$f" | head -30
               echo
             done
           } > dist/FAILURE_DIGEST.txt 2>&1
