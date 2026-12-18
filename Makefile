@@ -1,6 +1,17 @@
 TARGET = iphone:clang:latest:15.0
-ARCHS = arm64 arm64e
 THEOS_PACKAGE_SCHEME ?= rootless
+
+# 架构按 scheme 显式决定，不依赖外部环境推断：
+#   rootless（iphoneos-arm64）  -> arm64（arm64e 设备向后兼容加载）
+#   roothide（iphoneos-arm64e） -> arm64e（隐根环境的主力 ABI）
+# 注意：用 override 语义，防止命令行/环境里的 ARCHS 把这里覆盖掉。
+ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
+ARCHS = arm64e
+else
+ARCHS = arm64
+endif
+export ARCHS
+
 INSTALL_TARGET_PROCESSES = SpringBoard
 
 ifeq ($(THEOS_PACKAGE_DEBUG),0)
@@ -19,6 +30,9 @@ JBSensorPrefs_CODESIGN_FLAGS = --force --sign - --timestamp=none --identifier lo
 endif
 
 include $(THEOS)/makefiles/common.mk
+
+# 先打印实际生效的配置，避免"以为在编 arm64e 其实在编 arm64"
+$(info [JiboSensor] scheme=$(THEOS_PACKAGE_SCHEME) ARCHS=$(ARCHS) TARGET=$(TARGET))
 
 TWEAK_NAME = JiboSensor
 JiboSensor_FILES = src/SSTweak.m src/SSConfig.m
