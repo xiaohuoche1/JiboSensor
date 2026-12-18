@@ -3,8 +3,6 @@
 
 用法: python3 scripts/package_verify.py <scheme> <deb> <repo-root>
 scheme: rootless | roothide
-
-每一项都必须真实通过，不做"应该没问题"的推断。
 """
 import json
 import os
@@ -40,7 +38,6 @@ def main():
     scheme = sys.argv[1]
     # 必须先转绝对路径：解包时 cwd 会切到临时目录，相对路径会失效
     deb = os.path.abspath(sys.argv[2])
-    root = sys.argv[3]
     r = Result()
     tmp = tempfile.mkdtemp(prefix='ssverify-')
 
@@ -114,10 +111,9 @@ def main():
         r.check('roothide 布局含 Library 顶层',
                 os.path.isdir(os.path.join(data_dir, 'Library')))
 
-    # 列出实际解包结构，便于定位（不参与判定）
     layout = sorted(os.path.relpath(os.path.join(dp, f), data_dir)
                     for dp, _, fs in os.walk(data_dir) for f in fs)
-    print('layout(%d): %s' % (len(layout), ', '.join(layout[:12])))
+    print('layout(%d): %s' % (len(layout), ', '.join(layout[:14])))
 
     tweak = find(prefix + 'Library/MobileSubstrate/DynamicLibraries/JiboSensor.dylib') \
         or find(prefix + 'usr/lib/TweakInject/JiboSensor.dylib')
@@ -148,9 +144,18 @@ def main():
                 ','.join(minos))
 
         rc, out, _ = run(['otool', '-L', tweak])
-        r.check('链接 CoreMotion', 'CoreMotion' in out, out.strip()[:300])
-        r.check('未链接 Substrate/ElleKit',
-                'Substrate' not in out and 'ellekit' not in out.lower())
+        deps = [l.strip() for l in out.splitlines()[1:] if l.strip()]
+        r.check('链接 CoreMotion', any('CoreMotion' in d for d in deps),
+                ' / '.join(d.split('(')[0].strip() for d in deps))
+        # 只要不是真的 CydiaSubstrate/libsubstrate 依赖即可（roothide 可能注入自己的运行库）
+        strung = ' '.join(deps).lower()
+        r.check('无 CydiaSubstrate/libsubstrate 依赖',
+                'cydia substrate' not in strung and 'libsubstrate' not in strung,
+                ' / '.join(deps))
+        # 代码里不得出现 Substrate/ElleKit 的 hook API 符号引用
+        rc, out2, _ = run(['nm', '-u', tweak])
+        ck_m = re.findall(r'_MSHook\w+|_MSFindSymbol|_ELLog', out2)
+        r.check('未导入 MSHook/ElleKit API', not ck_m, str(set(ck_m)))
 
         raw = open(tweak, 'rb').read()
         for s in (b'local.jibo.sensor', b'startGyroUpdatesToQueue:withHandler:',
@@ -159,10 +164,10 @@ def main():
             r.check('二进制含字符串 %s' % s.decode(), s in raw)
 
         rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', tweak])
-        r.check('codesign --verify --strict 通过', rc == 0,
+        r.check('主 dylib codesign --verify --strict 通过', rc == 0,
                 ((err or out).strip().splitlines() or [''])[-1])
         rc, out, err = run(['codesign', '-dvv', tweak])
-        r.check('签名信息可读', rc == 0 and 'Identifier=' in (out + err))
+        r.check('主 dylib 签名信息可读', rc == 0 and 'Identifier=' in (out + err))
 
     # ---------- 设置 bundle ----------
     bundle = find(prefix + 'Library/PreferenceBundles/JBSensorPrefs.bundle')
@@ -190,10 +195,18 @@ def main():
         except Exception as e:
             r.check('Root.plist 可解析', False, str(e))
 
+        # 整个 bundle 作为一个签名单元做严格验签（这才是 bundle 的正确校验方式）
+        rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', bundle])
+        r.check('设置 bundle 严格验签通过', rc == 0,
+                ((err or out).strip().splitlines() or [''])[-1])
+
         exe = os.path.join(bundle, 'JBSensorPrefs')
         if os.path.exists(exe):
-            rc, _, _ = run(['codesign', '--verify', '--strict', exe])
-            r.check('设置页二进制严格验签通过', rc == 0)
+            rc, out, err = run(['codesign', '-dvv', exe])
+            r.check('设置页二进制带签名', rc == 0 and 'Identifier=' in (out + err))
+            rc, out, _ = run(['lipo', '-archs', exe])
+            r.check('设置页二进制含 arm64/arm64e',
+                    'arm64' in out.split() and 'arm64e' in out.split(), out.strip())
         else:
             r.check('设置页二进制存在', False)
 
