@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""tests/test_contract.py — 源码级静态契约测试（离线，不需要 SDK）
-
-校验的是"源码/资源必须满足的硬约束"，不是功能效果。
-"""
+"""tests/test_contract.py — 源码级静态契约测试（离线，不需要 SDK）"""
 import os
 import re
 import plistlib
@@ -118,7 +115,19 @@ info = plistlib.load(open(os.path.join(ROOT, 'prefs', 'Resources', 'Info.plist')
 prefs_m = read('prefs', 'SSRootListController.m')
 ck('NSPrincipalClass 与实现类一致',
    info['NSPrincipalClass'] == 'SSRootListController', info['NSPrincipalClass'])
-ck('实现类存在', '@implementation SSRootListController' in prefs_m)
+
+# 改成运行时注册后，不再有静态 @implementation，改为校验真实注册代码
+ck('运行时注册了 SSRootListController',
+   'objc_allocateClassPair(parent, "SSRootListController"' in prefs_m)
+ck('注册了 specifiers 方法', '"specifiers"' in prefs_m)
+ck('实现了 bundle 方法（定位 Root.plist 的关键）', '"bundle"' in prefs_m)
+ck('写回真实 _specifiers ivar',
+   'class_getInstanceVariable(parent, "_specifiers")' in prefs_m)
+ck('ivar 读不到时回退关联对象',
+   'objc_setAssociatedObject(self, &g_rows_fallback' in prefs_m)
+ck('动作方法与 Root.plist 一致',
+   all(('"%s"' % a) in prefs_m for a in ('diagnose', 'about', 'resetSettings')))
+
 loader = plistlib.load(open(os.path.join(ROOT, 'layout', 'Library', 'PreferenceLoader',
                                          'Preferences', 'JiboSensor.plist'), 'rb'))
 ck('PreferenceLoader detail 一致',
