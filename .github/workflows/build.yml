@@ -56,11 +56,13 @@ jobs:
           rm -rf packages
           make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0 \
                TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/rootless-build.log
-          test ${PIPESTATUS[0]} -eq 0
+          RC=${PIPESTATUS[0]}; echo "build_rc=$RC" >> "$GITHUB_ENV"
+          test $RC -eq 0 || exit 1
           DEB=$(pwd)/$(ls packages/*.deb)
-          echo "DEB=$DEB"
+          echo "deb=$DEB"
           python3 scripts/package_verify.py rootless "$DEB" "$(pwd)" 2>&1 | tee dist/rootless-verification.log
-          test ${PIPESTATUS[0]} -eq 0
+          RC=${PIPESTATUS[0]}; echo "verify_rc=$RC" >> "$GITHUB_ENV"
+          test $RC -eq 0 || exit 1
           cp "$DEB" dist/JiboSensor_0.1.0_rootless.deb
 
       - name: 隐根包
@@ -69,11 +71,13 @@ jobs:
           rm -rf packages .theos
           make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0 \
                TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/roothide-build.log
-          test ${PIPESTATUS[0]} -eq 0
+          RC=${PIPESTATUS[0]}; echo "build_rc_rh=$RC" >> "$GITHUB_ENV"
+          test $RC -eq 0 || exit 1
           DEB=$(pwd)/$(ls packages/*.deb)
-          echo "DEB=$DEB"
+          echo "deb=$DEB"
           python3 scripts/package_verify.py roothide "$DEB" "$(pwd)" 2>&1 | tee dist/roothide-verification.log
-          test ${PIPESTATUS[0]} -eq 0
+          RC=${PIPESTATUS[0]}; echo "verify_rc_rh=$RC" >> "$GITHUB_ENV"
+          test $RC -eq 0 || exit 1
           cp "$DEB" dist/JiboSensor_0.1.0_roothide.deb
 
       - name: 源码归档与真实状态说明
@@ -90,21 +94,25 @@ jobs:
             'CI 全绿不等于设备兼容，也不等于传感器行为已验证。' > dist/STATUS.txt
           (cd dist && shasum -a 256 *.deb *source.zip > SHA256SUMS && cat SHA256SUMS)
 
-      - name: 失败诊断注解
-        if: failure()
+      # 不管成功失败都写一份可读日志摘要，作为 artifact 落地（日志下载接口需要鉴权，
+      # artifact 用匿名 daily.link 可取回，便于离线核对真实报错）
+      - name: 写日志摘要
+        if: always()
         run: |
-          echo "=== 收集失败原因 ==="
-          for f in dist/*build.log dist/*verification.log; do
-            [ -f "$f" ] || continue
-            echo "--- $f ---"
-            grep -nE "error:|Error [0-9]|FAIL |No rule|undefined symbol|fatal error|VERIFY FAILED" "$f" \
-              | head -8 | sed 's/%/%25/g' | while IFS= read -r l; do
-                echo "::error::${l:0:380}"
-              done
-            tail -6 "$f" | sed 's/%/%25/g' | while IFS= read -r l; do
-              echo "::notice::TAIL ${f}: ${l:0:380}"
+          {
+            echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT sha=$GITHUB_SHA"
+            echo "build_rc=${build_rc:-n/a} verify_rc=${verify_rc:-n/a}"
+            echo "build_rc_rh=${build_rc_rh:-n/a} verify_rc_rh=${verify_rc_rh:-n/a}"
+            for f in dist/*.log; do
+              [ -f "$f" ] || continue
+              echo "===== $f ($(wc -l < "$f") lines) ====="
+              grep -nE "error:|Error [0-9]|FAIL |No rule|undefined symbol|fatal error|VERIFY|warning: -undefined" "$f" | head -20
+              echo "----- tail -----"
+              tail -8 "$f"
+              echo
             done
-          done
+          } > dist/FAILURE_DIGEST.txt 2>&1
+          cat dist/FAILURE_DIGEST.txt
 
       - uses: actions/upload-artifact@v4
         if: always()
