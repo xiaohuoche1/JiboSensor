@@ -5,10 +5,12 @@
   不同 Xcode 版本的措辞会变（"Executable Segment" 行有时没有），用正则容易漏检。
   这里直接读 LC_CODE_SIGNATURE → SuperBlob → CodeDirectory 的二进制字段。
 
-arm64 与 arm64e 的 cputype 都是 0x0100000c，区别只在 cpusubtype：
-  arm64  = 0
-  arm64e = 2（低 8 位；高 8 位是 capability bits，需要先屏蔽）
-  只看 cputype 会把 arm64e 误判成 arm64。
+arm64 与 arm64e 的 cputype 都是 0x0100000c，区别在 cpusubtype：
+  arm64  = 0x00000000
+  arm64e = 0x80000002   （低 8 位 = 2 是 ABI；bit31 是 capability 标志）
+  坑：必须按无符号读 cpusubtype。若按有符号读会得到 -2147483646，
+  再做 ~CPU_SUBTYPE_CAPABILITY_MASK 之类的按位运算就全错，
+  会把真正的 arm64e 判成 arm64。这里统一用无符号 + 低 8 位比较。
 
 segment_command_64 布局：
   cmd(4) cmdsize(4) segname(16) vmaddr(8) vmsize(8) fileoff(8)
@@ -29,33 +31,33 @@ CSMAGIC_CODEDIRECTORY = 0xfade0c02
 CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0
 
 CPU_TYPE_ARM64 = 0x0100000c
-CPU_SUBTYPE_CAPABILITY_MASK = 0xff000000
 CPU_SUBTYPE_ARM64E = 2
 
 
 def slices(data):
-    """把 fat 或 thin Mach-O 拆成 [(cpu, subtype, offset, size)]"""
+    """把 fat 或 thin Mach-O 拆成 [(cpu, subtype, offset, size)]（全部无符号）"""
     magic = struct.unpack_from('>I', data, 0)[0]
     if magic in (0xcafebabe, 0xcafebabf):
         n = struct.unpack_from('>I', data, 4)[0]
         out = []
         for i in range(n):
             if magic == 0xcafebabe:
-                cpu, sub, off, size, _al = struct.unpack_from('>iiIII', data, 8 + i * 20)
+                cpu, sub, off, size, _al = struct.unpack_from('>IIIII', data, 8 + i * 20)
             else:
-                cpu, sub, off, size, _al = struct.unpack_from('>iiQQI', data, 8 + i * 32)
+                cpu, sub, off, size, _al = struct.unpack_from('>IIQQI', data, 8 + i * 32)
             out.append((cpu, sub, off, size))
         return out
     if magic not in (0xcffaedfe, 0xfeedfacf):
         return []
-    cpu, sub = struct.unpack_from('<ii', data, 4)
+    cpu, sub = struct.unpack_from('<II', data, 4)
     return [(cpu, sub, 0, len(data))]
 
 
 def arch_name(cpu, sub):
     if cpu != CPU_TYPE_ARM64:
         return hex(cpu & 0xffffffff)
-    if (sub & ~CPU_SUBTYPE_CAPABILITY_MASK) == CPU_SUBTYPE_ARM64E:
+    # 只比较低 8 位：bit31（0x80000000）是 capability 位，不是 ABI 标识
+    if (sub & 0xff) == CPU_SUBTYPE_ARM64E:
         return 'arm64e'
     return 'arm64'
 
