@@ -3,21 +3,6 @@
 
 用法: python3 scripts/package_verify.py <scheme> <deb> <repo-root>
 scheme: rootless | roothide
-
-判定原则：
-  * 硬性失败项只放"真正会导致装不上/崩溃/功能全失效"的问题。
-  * 架构期望按 scheme 区分：
-      rootless（iphoneos-arm64）  交付 arm64 切片，arm64e 设备向后兼容加载
-      roothide（iphoneos-arm64e） 交付 arm64e 切片
-    期望集弄错会把正确产物判成失败。
-  * 对 arm64e 切片额外检查 PAC 指令：被标成 arm64e 却没有 pacibsp/autibsp
-    这类指令的切片不是真正的 arm64e 编译产物，A12+ 上必崩。
-  * 签名校验对象是可执行文件本身。bundle 内就地验签会把父 bundle 的资源
-    清单算进来（Theos 交付的 bundle 无 _CodeSignature），报
-    "code has no resources but signature indicates they must be present"。
-    这是上下文错配，故复制到干净目录后再严格验签。
-  * 反向加严真正致命的结构项：__TEXT initprot 必须含执行位
-    （签名无效时 dyld4 会把它降为 r--，构造函数一跑就 SIGBUS）。
 """
 import json
 import os
@@ -56,17 +41,32 @@ def pac_count(path, arch):
     为什么必查：arm64e 的 ABI 要求函数序言/尾声用 PAC 指令做指针认证。
     若切片被标成 arm64e 却没有任何 PAC 指令，说明它不是真正的 arm64e 编译产物
     （例如把 arm64 代码改头冒充），在 A12+ 设备上必崩。
+
+    工具可缺失：CI 镜像不一定装 llvm-objdump，otool 的 -arch 支持也因版本而异。
+    按可用性降级，全部不可用时返回 None（调用方跳过，不误判失败）。
     """
-    rc, out, err = run(['llvm-objdump', '-d', '--arch=' + arch, path])
-    if rc != 0 or not out:
-        rc, out, err = run(['otool', '-tvV', '-arch', arch, path])
-    blob = out + err
-    pat = r'\b(pacibsp|paciasp|autibsp|autiasp|paciza|pacizb|autiza|autizb|xpaci|xpacd|retab)\b'
+    blob = ''
+    if shutil.which('llvm-objdump'):
+        rc, out, err = run(['llvm-objdump', '-d', '--arch=' + arch, path])
+        if rc == 0 and out:
+            blob = out
+    if not blob and shutil.which('otool'):
+        rc, out, err = run(['otool', '-tvV', path])
+        if rc == 0 and out:
+            blob = out
+    if not blob:
+        return None
+    pat = r'(pacibsp|paciasp|autibsp|autiasp|paciza|pacizb|autiza|autizb|xpaci|xpacd|retab)'
     return len(re.findall(pat, blob))
 
 
 def verify_executable(r, label, path, want_arches):
-    """对一个可执行 Mach-O 做结构 + 签名校验"""
+    """对一个可执行 Mach-O 做结构 + 签名校验。
+
+    want_arches 由 scheme 决定：
+      rootless（iphoneos-arm64）  交付 arm64 切片，arm64e 设备向后兼容加载
+      roothide（iphoneos-arm64e） 交付 arm64e 切片
+    """
     info = macho_sig.parse(path)
     missing = [a for a in want_arches if a not in info]
     r.check('%s 含期望架构 %s' % (label, '+'.join(want_arches)),
@@ -84,15 +84,24 @@ def verify_executable(r, label, path, want_arches):
                 int(cd['version'], 16) >= 0x20400, cd['version'])
         r.check('%s[%s] nCodeSlots > 0' % (label, arch), cd['n_code'] > 0, str(cd['n_code']))
         if 'exec_seg_limit' in cd:
+            # 致命项：limit=0 时 dyld4 判定该 image 无可执行代码，__TEXT 被降为 r--，
+            # 构造函数一执行就 SIGBUS（KERN_PROTECTION_FAILURE）
             r.check('%s[%s] execSegLimit 非 0' % (label, arch),
                     cd['exec_seg_limit'] > 0, hex(cd['exec_seg_limit']))
             r.check('%s[%s] execSegBase 为 0（__TEXT 起始）' % (label, arch),
                     cd['exec_seg_base'] == 0, hex(cd['exec_seg_base']))
         if arch == 'arm64e':
             n = pac_count(path, arch)
-            r.check('%s[arm64e] 含 PAC 指令（否则 A12+ 会崩）' % label, n > 0,
-                    'pac指令数=%d' % n)
+            if n is None:
+                print('SKIP  %s[arm64e] PAC 检测（镜像无 llvm-objdump/otool）' % label)
+            else:
+                r.check('%s[arm64e] 含 PAC 指令（否则 A12+ 会崩）' % label, n > 0,
+                        'pac指令数=%d' % n)
 
+    # 验签上下文：bundle 内就地验签会把父 bundle 的资源清单算进来并报
+    # "code has no resources but signature indicates they must be present"
+    # —— Theos 交付的 bundle 无 _CodeSignature，这是上下文错配，不是签名损坏。
+    # 复制到干净临时目录后再严格验签，才是在验证这个二进制本身。
     staging = os.path.join(tempfile.mkdtemp(prefix='ssvfy-exe-'), os.path.basename(path))
     shutil.copy2(path, staging)
     rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', staging])
