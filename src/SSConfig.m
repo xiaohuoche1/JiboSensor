@@ -1,5 +1,6 @@
 // SSConfig.m — 配置读写的唯一实现（tweak 与设置页共用同一份源码）
 #import <CoreFoundation/CoreFoundation.h>
+#import <Foundation/Foundation.h>
 #import "SSShared.h"
 #include <syslog.h>
 
@@ -18,15 +19,20 @@ static BOOL ss_bool(CFPropertyListRef v, BOOL fb) {
     return fb;
 }
 
-static BOOL ss_read_bool(const char *key, BOOL fb) {
+static CFPropertyListRef ss_copy(const char *key) {
     CFStringRef k = ss_cf(key);
     CFStringRef d = ss_cf(SS_DOMAIN);
     CFPropertyListRef v = CFPreferencesCopyValue(k, d, kCFPreferencesCurrentUser,
                                                  kCFPreferencesAnyHost);
-    BOOL r = ss_bool(v, fb);
-    if (v) CFRelease(v);
     CFRelease(k);
     CFRelease(d);
+    return v;   // 调用方负责 CFRelease
+}
+
+static BOOL ss_read_bool(const char *key, BOOL fb) {
+    CFPropertyListRef v = ss_copy(key);
+    BOOL r = ss_bool(v, fb);
+    if (v) CFRelease(v);
     return r;
 }
 
@@ -61,7 +67,8 @@ NSArray *SSAllBits(void) {
 }
 
 SSConfig SSDefaultConfig(void) {
-    return (SSConfig){ .enabled = NO, .springboard = NO, .mask = SS_ALL_BITS };
+    return (SSConfig){ .enabled = NO, .springboard = NO, .appsOnly = NO,
+                       .mask = SS_ALL_BITS };
 }
 
 SSConfig SSReadConfig(void) {
@@ -73,6 +80,7 @@ SSConfig SSReadConfig(void) {
     SSConfig c;
     c.enabled = ss_read_bool("ss.enabled", def.enabled);
     c.springboard = ss_read_bool("ss.springboard", def.springboard);
+    c.appsOnly = ss_read_bool("ss.appsOnly", def.appsOnly);
     uint32_t mask = 0;
     for (NSNumber *b in SSAllBits()) {
         uint32_t bit = b.unsignedIntValue;
@@ -88,4 +96,59 @@ void SSNotifyChange(void) {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
                                          n, NULL, NULL, true);
     CFRelease(n);
+}
+
+// ---------------------------------------------------------------- 应用白名单
+NSArray *SSReadAppList(void) {
+    CFPropertyListRef v = ss_copy("ss.apps");
+    NSArray *out = nil;
+    if (v) {
+        CFTypeID t = CFGetTypeID(v);
+        if (t == CFArrayGetTypeID()) out = CFBridgingRelease(v);   // 转移所有权
+        else CFRelease(v);
+    }
+    NSMutableArray *clean = [NSMutableArray array];
+    for (id item in out) {
+        if ([item isKindOfClass:NSString.class] && [item length] > 0)
+            [clean addObject:item];
+    }
+    return clean;
+}
+
+BOOL SSWriteAppList(NSArray *apps) {
+    NSMutableArray *clean = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (id item in apps) {
+        if (![item isKindOfClass:NSString.class] || [item length] == 0) continue;
+        if ([seen containsObject:item]) continue;
+        [seen addObject:item];
+        [clean addObject:item];
+    }
+    CFPreferencesSetAppValue(CFSTR("ss.apps"),
+                             (__bridge CFPropertyListRef)clean, CFSTR(SS_DOMAIN));
+    return CFPreferencesAppSynchronize(CFSTR(SS_DOMAIN));
+}
+
+NSString *SSProcessBundleID(void) {
+    static NSString *cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // 注入到普通 App 时 mainBundle 就是目标 App。
+        // SpringBoard 的情况由 tweak 侧单独处理，这里只负责取标识。
+        NSString *bid = [NSBundle mainBundle].bundleIdentifier;
+        if ([bid isKindOfClass:NSString.class] && [bid length] > 0) {
+            cached = [bid copy];
+        } else {
+            cached = [[[NSProcessInfo processInfo] processName] copy];
+        }
+    });
+    return cached;
+}
+
+BOOL SSProcessAllowed(void) {
+    if (!SSReadConfig().appsOnly) return YES;      // 未启用白名单模式：全部生效
+    NSArray *apps = SSReadAppList();
+    if (apps.count == 0) return NO;                // 空名单 = 什么都不选，按"不生效"
+    NSString *bid = SSProcessBundleID();
+    return bid != nil && [apps containsObject:bid];
 }
