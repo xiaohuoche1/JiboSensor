@@ -1,13 +1,11 @@
 // SSRootListController.m — 设置页（运行时注册版）
 //
 // 为什么改成运行时注册而不是静态 @interface/@implementation：
-//  1) 静态声明 `@interface PSListController : UIViewController` 是假声明，
-//     编译期的 ivar 布局与真实 PSListController 不一致，任何 self->ivar 访问
-//     都会错位，所以只能完全绕开。
+//  1) 静态声明一个假的 PSListController 接口，编译期的 ivar 布局与真实类不一致，
+//     任何实例变量访问都会错位，所以只能完全绕开静态声明。
 //  2) PSListController 的表格行数走的是它自己缓存的 `_specifiers` ivar，
 //     不是每次调用 -specifiers。如果只覆盖 -specifiers 而不把结果写回真实
-//     ivar，就会得到「表在、但一行都不显示」的空白页 —— 这正是第一次交付
-//     的现象（截图里只有滚动条）。
+//     ivar，就会得到「表在、但一行都不显示」的空白页。
 //  3) 运行时可拿到真实 Ivar 偏移（class_getInstanceVariable），写回是安全的。
 //
 // 另外必须实现 -bundle：Preferences 用它定位 Root.plist。默认实现依赖
@@ -50,6 +48,7 @@ static NSBundle *ss_bundle(id self, SEL _cmd) {
 // ------------------------------------------------------------------ 列表
 // 读 → 空则加载 → 写回真实 ivar → 返回。写回这一步是显示与否的关键。
 static NSArray *ss_specifiers(id self, SEL _cmd) {
+    (void)_cmd;
     // 先读真实 ivar，读不到再读关联对象
     NSArray *items = g_rows ? object_getIvar(self, g_rows) : nil;
     if (items.count == 0)
@@ -64,6 +63,18 @@ static NSArray *ss_specifiers(id self, SEL _cmd) {
     }
     return items;
 }
+
+// ------------------------------------------------------------------ 弹窗（先定义，供下面调用）
+static void ss_show(id self, NSString *title, NSString *message) {
+    UIViewController *owner = (UIViewController *)self;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title
+                                                             message:message
+                                                      preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+    [owner presentViewController:a animated:YES completion:nil];
+}
+
+static void ss_fail(id self, SEL _cmd, NSString *why);
 
 // ------------------------------------------------------------------ 存取值
 static id ss_read_pref(id self, SEL _cmd, id specifier) {
@@ -85,30 +96,21 @@ static void ss_set_pref(id self, SEL _cmd, id value, id specifier) {
     CFPreferencesSetAppValue((__bridge CFStringRef)key,
                              (__bridge CFPropertyListRef)value, CFSTR(SS_DOMAIN));
     if (!CFPreferencesAppSynchronize(CFSTR(SS_DOMAIN))) {
-        [self performSelector:NSSelectorFromString(@"fail:") withObject:@"偏好同步失败"];
+        ss_fail(self, _cmd, @"偏好同步失败");
         return;
     }
+    // 写后独立读回校验：确认刚落盘的值能被重新读出
     id back = ss_read_pref(self, _cmd, specifier);
     if (back == nil || ![back isEqual:value]) {
-        [self performSelector:NSSelectorFromString(@"fail:") withObject:@"读回校验失败"];
+        ss_fail(self, _cmd, @"读回校验失败");
         return;
     }
     SSNotifyChange();
 }
 
-// ------------------------------------------------------------------ 弹窗
-static void ss_show(id self, NSString *title, NSString *message) {
-    UIViewController *owner = (UIViewController *)self;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:title
-                                                             message:message
-                                                      preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
-    [owner presentViewController:a animated:YES completion:nil];
-}
-
 static void ss_fail(id self, SEL _cmd, NSString *why) {
     (void)_cmd;
-    [self reloadSpecifiers];
+    [(id)self reloadSpecifiers];
     ss_show(self, @"未能确认保存",
             [NSString stringWithFormat:@"%@。当前生效状态不确定，请重新进入设置确认。", why]);
 }
@@ -167,7 +169,7 @@ static void ss_reset(id self, SEL _cmd) {
         SSNotifyChange();
         id owner2 = weakOwner;
         if (!owner2) return;
-        [owner2 reloadSpecifiers];
+        [(id)owner2 reloadSpecifiers];
         ss_show(owner2, ok ? @"已恢复默认" : @"同步失败",
                 ok ? @"默认值已写入并广播；已运行的 App 会在下一次读写传感器时生效。"
                    : @"写入未能确认，请重新进入设置检查。");
@@ -179,7 +181,7 @@ static void ss_reset(id self, SEL _cmd) {
 static void ss_view_will_appear(id self, SEL _cmd, BOOL animated) {
     if (g_viewWillAppearOrig)
         ((void (*)(id, SEL, BOOL))g_viewWillAppearOrig)(self, _cmd, animated);
-    [self reloadSpecifiers];
+    [(id)self reloadSpecifiers];
 }
 
 // ------------------------------------------------------------------ 注册
@@ -195,11 +197,10 @@ static void ss_register_prefs_page(void) {
         Class parent = NSClassFromString(@"PSListController");
         if (!parent) return;
 
-        // 若已存在同名类（重复加载），直接复用，避免 allocate 失败
-        Class cls = NSClassFromString(@"SSRootListController");
-        if (cls) return;
+        // 重复加载时直接复用，避免 allocateClassPair 失败
+        if (NSClassFromString(@"SSRootListController")) return;
 
-        cls = objc_allocateClassPair(parent, "SSRootListController", 0);
+        Class cls = objc_allocateClassPair(parent, "SSRootListController", 0);
         if (!cls) return;
 
         g_rows = class_getInstanceVariable(parent, "_specifiers");
