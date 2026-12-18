@@ -4,12 +4,6 @@
 空白页的根因是"表格行数来自 PSListController 缓存的 _specifiers ivar，
 只覆盖 -specifiers 而不写回 ivar 就会一行都不显示"。这里把这条约束
 固化成可执行的检查，避免以后改动又退回空白页。
-
-同时检查 Preferences 的其它必需契约：
-  - 必须实现 -bundle（否则 loadSpecifiersFromPlistName: 拿不到 Root.plist）
-  - 必须实现 -specifiers 并在首次加载后写回 ivar（或关联对象回退）
-  - 每个 PSButtonCell 的 action 方法必须在控制器里真的有实现
-  - readPreferenceValue:/setPreferenceValue:specifier: 的类型编码必须正确
 """
 import os
 import plistlib
@@ -63,9 +57,10 @@ ck('viewWillAppear 用真实方法的类型编码（不硬编码 B/c）',
 # ---------- 动作方法齐全 ----------
 root = plistlib.load(open(os.path.join(ROOT, 'prefs', 'Resources', 'Root.plist'), 'rb'))
 actions = {i['action'] for i in root['items'] if i.get('cell') == 'PSButtonCell'}
-ck('Root.plist 有按钮动作', len(actions) == 3, str(sorted(actions)))
+ck('Root.plist 有 5 个按钮动作', len(actions) == 5, str(sorted(actions)))
 IMPL_NAMES = {'diagnose': 'ss_diagnose', 'about': 'ss_about',
-              'resetSettings': 'ss_reset'}
+              'resetSettings': 'ss_reset',
+              'pickApps': 'ss_pick_apps', 'appsSummary': 'ss_apps_summary'}
 for a in actions:
     impl = IMPL_NAMES.get(a)
     ck('动作 %s 在控制器中已注册' % a,
@@ -86,6 +81,8 @@ ck('没有访问未声明父类 ivar（->_specifiers 直接引用）',
    '->_specifiers' not in src)
 ck('不 import Preferences 私有头（避免链接失败）',
    'Preferences/PSListController.h' not in src)
+ck('没有 performSelector（ARC 下 -Werror 会失败）',
+   'performSelector' not in src)
 
 print('\n%d checks, %d failed' % (checks, len(fails)))
 if fails:
