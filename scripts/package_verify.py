@@ -38,12 +38,9 @@ class Result:
 def pac_count(path, arch):
     """统计该切片里的 PAC 指令数（pacibsp / autibsp / paciza ...）。
 
-    为什么必查：arm64e 的 ABI 要求函数序言/尾声用 PAC 指令做指针认证。
-    若切片被标成 arm64e 却没有任何 PAC 指令，说明它不是真正的 arm64e 编译产物
-    （例如把 arm64 代码改头冒充），在 A12+ 设备上必崩。
-
-    工具可缺失：CI 镜像不一定装 llvm-objdump，otool 的 -arch 支持也因版本而异。
-    按可用性降级，全部不可用时返回 None（调用方跳过，不误判失败）。
+    arm64e 的 ABI 要求函数序言/尾声用 PAC 指令做指针认证。被标成 arm64e
+    却没有任何 PAC 指令的切片不是真正的 arm64e 编译产物，A12+ 上必崩。
+    工具可缺失，全部不可用时返回 None（调用方跳过，不误判失败）。
     """
     blob = ''
     if shutil.which('llvm-objdump'):
@@ -101,7 +98,6 @@ def verify_executable(r, label, path, want_arches):
     # 验签上下文：bundle 内就地验签会把父 bundle 的资源清单算进来并报
     # "code has no resources but signature indicates they must be present"
     # —— Theos 交付的 bundle 无 _CodeSignature，这是上下文错配，不是签名损坏。
-    # 复制到干净临时目录后再严格验签，才是在验证这个二进制本身。
     staging = os.path.join(tempfile.mkdtemp(prefix='ssvfy-exe-'), os.path.basename(path))
     shutil.copy2(path, staging)
     rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', staging])
@@ -288,12 +284,14 @@ def main():
             r.check('设置页未链接 Preferences 框架',
                     'Preferences.framework' not in out,
                     ' / '.join(l.split('(')[0].strip() for l in out.splitlines()[1:6]))
-            rc, out, _ = run(['nm', '-u', exe])
-            r.check('设置页动态引用 PSListController（由 Preferences 进程解析）',
-                    'PSListController' in out)
             raw = open(exe, 'rb').read()
+            # 运行时注册时 PSListController 通过 NSClassFromString 解析，
+            # 不会出现在 nm -u 里，所以直接查字符串即可
+            r.check('设置页引用 PSListController 类名（运行时解析）',
+                    b'PSListController' in raw)
             for s in (b'SSRootListController', b'readPreferenceValue:',
-                      b'setPreferenceValue:specifier:', b'ss.gyro', b'resetSettings'):
+                      b'setPreferenceValue:specifier:', b'ss.gyro', b'resetSettings',
+                      b'objc_allocateClassPair'):
                 r.check('设置页二进制含 %s' % s.decode(), s in raw)
         else:
             r.check('设置页二进制存在', False)
