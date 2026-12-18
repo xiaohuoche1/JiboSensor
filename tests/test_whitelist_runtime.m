@@ -5,6 +5,8 @@
 // 这里用真实的 CFPreferences 写入/读出，直接调 SSProcessAllowed()。
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <objc/runtime.h>
+#include <stdio.h>
 #import "SSShared.h"
 
 static int g_pass, g_fail;
@@ -16,7 +18,7 @@ static void ck(const char *name, BOOL ok) {
 
 static void set_bool(const char *key, BOOL v) {
     CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
-    CFPreferencesSetAppValue(k, v ? kCFBooleanTrue : kCFBooleanFalse, CFSTR(SS_DOMAIN));
+    CFPreferencesSetAppValue(k, (__bridge CFPropertyListRef)@(v), CFSTR(SS_DOMAIN));
     CFRelease(k);
 }
 
@@ -68,17 +70,21 @@ int main(void) {
         sync_prefs();
         ck("自己不在名单里时返回 NO", SSProcessAllowed() == NO);
 
-        // ---- 5) 去重与非法项过滤（先诊断存储层行为）----
+        // ---- 5) 去重与非法项过滤（含存储层诊断）----
         clear_all();
-        NSArray *raw = @[@"com.a", @"com.a", @"", [NSNumber numberWithInt:1], @"com.b"];
-        set_apps(raw);
+        set_apps(@[@"com.a", @"com.a", @"", [NSNumber numberWithInt:1], @"com.b"]);
         sync_prefs();
         CFPropertyListRef stored = CFPreferencesCopyAppValue(CFSTR("ss.apps"),
-                                                             CFSTR(SS_DOMAIN));
-        printf("stored class = %s\n",
-               stored ? class_getName(object_getClass((__bridge id)stored)) : "(null)");
-        printf("stored = %s\n", [[(__bridge id)stored description] UTF8String] ?: "(null)");
-        if (stored) CFRelease(stored);
+                                                            CFSTR(SS_DOMAIN));
+        if (stored) {
+            printf("stored class = %s\n",
+                   class_getName(object_getClass((__bridge id)stored)));
+            printf("stored = %s\n",
+                   [[(__bridge id)stored description] UTF8String] ?: "(null)");
+            CFRelease(stored);
+        } else {
+            printf("stored = (null)\n");
+        }
 
         NSArray *read = SSReadAppList();
         printf("read count = %lu -> %s\n", (unsigned long)read.count,
