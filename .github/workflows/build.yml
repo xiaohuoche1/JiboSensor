@@ -24,12 +24,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 生成图标并跑离线静态契约测试
+      - name: 生成图标并跑离线静态测试
         run: |
           set -euo pipefail
           mkdir -p dist
           python3 resources.py
           python3 tests/test_contract.py | tee dist/contract-tests.json
+          python3 tests/test_prefs_runtime.py | tee dist/prefs-runtime-tests.json
+          python3 tests/test_whitelist.py | tee dist/whitelist-static-tests.json
+
+      - name: 真实 Foundation 白名单真值表测试
+        run: |
+          set -euo pipefail
+          xcrun clang -fobjc-arc -Wall -Wextra -Werror \
+            -framework Foundation -framework CoreFoundation \
+            -Isrc tests/test_whitelist_runtime.m src/SSConfig.m \
+            -o /tmp/test-whitelist
+          /tmp/test-whitelist | tee dist/whitelist-runtime-tests.json
+          xcrun clang -fobjc-arc -fsanitize=undefined -fno-sanitize-recover=all \
+            -framework Foundation -framework CoreFoundation \
+            -Isrc tests/test_whitelist_runtime.m src/SSConfig.m \
+            -o /tmp/test-whitelist-u
+          /tmp/test-whitelist-u | tee dist/whitelist-runtime-ubsan.json
 
       - name: 固定版本 RootHide Theos 与 Apple SDK
         run: |
@@ -61,8 +77,7 @@ jobs:
           DEB=$(pwd)/$(ls packages/*.deb)
           cp "$DEB" dist/JiboSensor_0.1.0_rootless.deb
           echo "deb=$DEB"
-          # 记录真实架构事实（不是校验，纯粹取证）
-          mkdir -p /tmp/insp && rm -rf /tmp/insp/* 
+          mkdir -p /tmp/insp && rm -rf /tmp/insp/*
           (cd /tmp/insp && ar x "$DEB" && mkdir -p d && tar -xf data.tar.* -C d) || true
           DY=$(find /tmp/insp/d -name 'JiboSensor.dylib' | head -1)
           { echo "--- lipo -archs ---"; lipo -archs "$DY";
@@ -106,8 +121,8 @@ jobs:
             '目标 iOS 15.0-17.3.1 全系列机型。' \
             '已完成：云端 Theos 真实编译、Apple codesign --verify --strict 严格验签、' \
             'Mach-O 结构/架构/最低版本/依赖/导入符号/CodeDirectory(execSegLimit)/PAC 指令静态校验、' \
-            '设置页资源与 PreferenceLoader 绑定校验。' \
-            '未完成：iPhone 真机安装、注入、设置页加载、传感器功能实测。' \
+            '设置页资源与 PreferenceLoader 绑定校验、白名单真值表（真实 Foundation）测试。' \
+            '未完成：iPhone 真机安装、注入、设置页加载、应用列表枚举、传感器功能实测。' \
             'CI 全绿不等于设备兼容，也不等于传感器行为已验证。' > dist/STATUS.txt
           (cd dist && shasum -a 256 *.deb *source.zip > SHA256SUMS && cat SHA256SUMS)
 
@@ -118,10 +133,10 @@ jobs:
             echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT sha=$GITHUB_SHA"
             echo "build_rc=${build_rc:-n/a} verify_rc=${verify_rc:-n/a}"
             echo "build_rc_rh=${build_rc_rh:-n/a} verify_rc_rh=${verify_rc_rh:-n/a}"
-            for f in dist/*.log dist/*facts.txt; do
+            for f in dist/*.log dist/*facts.txt dist/*tests.json; do
               [ -f "$f" ] || continue
               echo "===== $f ====="
-              grep -nE "error:|Error [0-9]|FAIL |VERIFY|^cd:|ARCHS=|Compiling|Linking|archs|architecture" "$f" | head -30
+              grep -nE "error:|Error [0-9]|FAIL |VERIFY|^cd:|ARCHS=|archs|architecture" "$f" | head -25
               echo
             done
           } > dist/FAILURE_DIGEST.txt 2>&1
