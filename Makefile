@@ -33,15 +33,18 @@ endif
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
+# 设置 bundle。注意：不设 PRIVATE_FRAMEWORKS = Preferences。
+# RootHide Theos 没有 Preferences.framework 的 stub，链接会报
+# `ld: framework 'Preferences' not found`。PSListController 运行时在
+# Preferences 进程内，动态查找即可解析，故用 dynamic_lookup。
 BUNDLE_NAME = JBSensorPrefs
 JBSensorPrefs_FILES = prefs/SSRootListController.m src/SSConfig.m
 JBSensorPrefs_CFLAGS = -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations
 JBSensorPrefs_OBJCFLAGS = -fobjc-arc -fblocks
 JBSensorPrefs_FRAMEWORKS = Foundation UIKit CoreFoundation CoreMotion
-JBSensorPrefs_PRIVATE_FRAMEWORKS = Preferences
 JBSensorPrefs_INSTALL_PATH = /Library/PreferenceBundles
 JBSensorPrefs_RESOURCE_DIRS = prefs/Resources
-JBSensorPrefs_LDFLAGS = -Wl,-install_name,JBSensorPrefs
+JBSensorPrefs_LDFLAGS = -Wl,-install_name,JBSensorPrefs -Wl,-undefined,dynamic_lookup
 
 ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
 JBSensorPrefs_LIBRARIES += roothide
