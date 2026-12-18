@@ -1,0 +1,90 @@
+name: 季伯传感器 dual build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jbsensor-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 生成图标并跑离线静态契约测试
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 resources.py
+          python3 tests/test_contract.py | tee dist/contract-tests.json
+
+      - name: 固定版本 RootHide Theos 与 Apple SDK
+        run: |
+          set -euo pipefail
+          export THEOS="$HOME/theos"
+          git init -q "$THEOS"
+          git -C "$THEOS" remote add origin https://github.com/roothide/theos.git
+          git -C "$THEOS" fetch --depth=1 origin 8405d3154af9c452195823f3a486181af04819f2
+          git -C "$THEOS" checkout --detach FETCH_HEAD
+          test "$(git -C "$THEOS" rev-parse 'HEAD^{tree}')" = 29447d4c3d2dca0e1f7e1a6057e0308de51d7a29
+          git -C "$THEOS" submodule update --init --recursive --depth 1
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          mkdir -p "$THEOS/sdks"
+          ln -sfn "$SDK_PATH" "$THEOS/sdks/iPhoneOS${SDK_VER}.sdk"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          { sw_vers; xcodebuild -version; xcrun clang --version; echo "SDK $SDK_VER";
+            git -C "$THEOS" rev-parse HEAD; } | tee dist/toolchain.txt
+
+      - name: 无根包
+        run: |
+          set -euo pipefail
+          rm -rf packages
+          make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0 2>&1 | tee dist/rootless-build.log
+          DEB=$(ls packages/*.deb)
+          python3 scripts/package_verify.py rootless "$DEB" . 2>&1 | tee dist/rootless-verification.log
+          cp "$DEB" dist/JiboSensor_0.1.0_rootless.deb
+
+      - name: 隐根包
+        run: |
+          set -euo pipefail
+          rm -rf packages .theos
+          make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0 2>&1 | tee dist/roothide-build.log
+          DEB=$(ls packages/*.deb)
+          python3 scripts/package_verify.py roothide "$DEB" . 2>&1 | tee dist/roothide-verification.log
+          cp "$DEB" dist/JiboSensor_0.1.0_roothide.deb
+
+      - name: 源码归档与真实状态说明
+        run: |
+          set -euo pipefail
+          git archive --format=zip HEAD > dist/JiboSensor_0.1.0_source.zip
+          cp README.md dist/
+          git rev-parse HEAD > dist/SOURCE_COMMIT
+          printf '%s\n' \
+            '目标 iOS 15.0-17.3.1 全系列机型。' \
+            '已完成：云端 Theos 真实编译、Apple codesign --verify --strict 严格验签、' \
+            'Mach-O 结构/架构/最低版本/依赖/字符串静态校验、设置页资源解析校验。' \
+            '未完成：iPhone 真机安装、注入、设置页加载、传感器功能实测。' \
+            'CI 全绿不等于设备兼容，也不等于传感器行为已验证。' > dist/STATUS.txt
+          (cd dist && shasum -a 256 *.deb *source.zip > SHA256SUMS && cat SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: JiboSensor-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/
+          retention-days: 14
+          if-no-files-found: warn
