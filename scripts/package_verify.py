@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,9 +37,18 @@ def main():
     if len(sys.argv) < 4:
         print(__doc__)
         return 2
-    scheme, deb, root = sys.argv[1], sys.argv[2], sys.argv[3]
+    scheme = sys.argv[1]
+    # 必须先转绝对路径：解包时 cwd 会切到临时目录，相对路径会失效
+    deb = os.path.abspath(sys.argv[2])
+    root = sys.argv[3]
     r = Result()
     tmp = tempfile.mkdtemp(prefix='ssverify-')
+
+    if not os.path.isfile(deb):
+        r.check('deb 文件存在', False, deb)
+        print(json.dumps({'scheme': scheme, 'failures': r.failures}))
+        return 1
+    r.check('deb 文件存在', True, '%d B' % os.path.getsize(deb))
 
     # ---------- ar 成员 ----------
     rc, out, err = run(['ar', 't', deb])
@@ -103,6 +113,11 @@ def main():
                 not os.path.isdir(os.path.join(data_dir, 'var/jb')))
         r.check('roothide 布局含 Library 顶层',
                 os.path.isdir(os.path.join(data_dir, 'Library')))
+
+    # 列出实际解包结构，便于定位（不参与判定）
+    layout = sorted(os.path.relpath(os.path.join(dp, f), data_dir)
+                    for dp, _, fs in os.walk(data_dir) for f in fs)
+    print('layout(%d): %s' % (len(layout), ', '.join(layout[:12])))
 
     tweak = find(prefix + 'Library/MobileSubstrate/DynamicLibraries/JiboSensor.dylib') \
         or find(prefix + 'usr/lib/TweakInject/JiboSensor.dylib')
@@ -190,7 +205,7 @@ def main():
                 dd = open(p, 'rb').read()
                 ok = dd[:8] == b'\x89PNG\r\n\x1a\n'
                 if ok:
-                    w, h = struct_unpack(dd[16:24])
+                    w, h = struct.unpack('>II', dd[16:24])
                     ok = (w, h) == (want, want)
             r.check('图标 %s 尺寸 %d' % (n, want), ok)
 
@@ -208,20 +223,14 @@ def main():
         except Exception as e:
             r.check('PreferenceLoader 可解析', False, str(e))
 
-    summary = {'scheme': scheme, 'deb': os.path.abspath(deb),
-               'bytes': os.path.getsize(deb), 'checks': len(r.items),
-               'failures': r.failures}
+    summary = {'scheme': scheme, 'deb': deb, 'bytes': os.path.getsize(deb),
+               'checks': len(r.items), 'failures': r.failures}
     print(json.dumps(summary, ensure_ascii=False))
     if r.failures:
         print('VERIFY FAILED: %d check(s)' % r.failures)
         return 1
     print('VERIFY OK: %d checks passed' % len(r.items))
     return 0
-
-
-def struct_unpack(b):
-    import struct
-    return struct.unpack('>II', b)
 
 
 if __name__ == '__main__':
