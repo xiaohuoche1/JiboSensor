@@ -236,7 +236,8 @@ def main():
         for s in (b'local.jibo.sensor', b'startGyroUpdatesToQueue:withHandler:',
                   b'startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:',
                   b'isGyroAvailable', b'stopGyroUpdates', b'queryActivityStartingFromDate:',
-                  b'CMHeadphoneMotionManager', b'ss.springboard'):
+                  b'CMHeadphoneMotionManager', b'ss.springboard', b'ss.appsOnly',
+                  b'SSProcessAllowed'):
             r.check('二进制含 %s' % s.decode(), s in raw)
 
         want = ('arm64e',) if scheme == 'roothide' else ('arm64',)
@@ -262,10 +263,11 @@ def main():
         try:
             rp = plistlib.load(open(os.path.join(bundle, 'Root.plist'), 'rb'))
             switches = [i for i in rp.get('items', []) if i.get('cell') == 'PSSwitchCell']
-            r.check('Root.plist 含 9 个开关', len(switches) == 9, 'got %d' % len(switches))
+            r.check('Root.plist 含 10 个开关', len(switches) == 10, 'got %d' % len(switches))
             keys = {i.get('key') for i in switches}
             for want_key in ('ss.enabled', 'ss.gyro', 'ss.accel', 'ss.mag', 'ss.motion',
-                             'ss.altimeter', 'ss.pedometer', 'ss.activity', 'ss.springboard'):
+                             'ss.altimeter', 'ss.pedometer', 'ss.activity',
+                             'ss.springboard', 'ss.appsOnly'):
                 r.check('Root.plist 含键 %s' % want_key, want_key in keys)
             bad = [i.get('key') for i in switches
                    if i.get('get') != 'readPreferenceValue:'
@@ -273,6 +275,9 @@ def main():
             r.check('所有开关绑定 get/set', not bad, str(bad))
             r.check('所有开关 defaults 域正确',
                     all(i.get('defaults') == 'local.jibo.sensor' for i in switches))
+            actions = {i['action'] for i in rp.get('items', [])
+                       if i.get('cell') == 'PSButtonCell'}
+            r.check('按钮动作含白名单入口', 'pickApps' in actions, str(sorted(actions)))
         except Exception as e:
             r.check('Root.plist 可解析', False, str(e))
 
@@ -285,13 +290,12 @@ def main():
                     'Preferences.framework' not in out,
                     ' / '.join(l.split('(')[0].strip() for l in out.splitlines()[1:6]))
             raw = open(exe, 'rb').read()
-            # 运行时注册时 PSListController 通过 NSClassFromString 解析，
-            # 不会出现在 nm -u 里，所以直接查字符串即可
-            r.check('设置页引用 PSListController 类名（运行时解析）',
-                    b'PSListController' in raw)
-            for s in (b'SSRootListController', b'readPreferenceValue:',
-                      b'setPreferenceValue:specifier:', b'ss.gyro', b'resetSettings',
-                      b'objc_allocateClassPair'):
+            # 运行时注册时 PSListController / LSApplicationWorkspace 都通过
+            # NSClassFromString 解析，不会出现在 nm -u 里，直接查字符串即可
+            for s in (b'PSListController', b'LSApplicationWorkspace',
+                      b'SSRootListController', b'SSAppPickerController',
+                      b'readPreferenceValue:', b'setPreferenceValue:specifier:',
+                      b'pickApps', b'resetSettings', b'objc_allocateClassPair'):
                 r.check('设置页二进制含 %s' % s.decode(), s in raw)
         else:
             r.check('设置页二进制存在', False)
