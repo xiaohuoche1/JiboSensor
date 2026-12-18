@@ -36,7 +36,7 @@ $(info [JiboSensor] scheme=$(THEOS_PACKAGE_SCHEME) ARCHS=$(ARCHS) TARGET=$(TARGE
 
 TWEAK_NAME = JiboSensor
 JiboSensor_FILES = src/SSTweak.m src/SSConfig.m
-JiboSensor_CFLAGS = -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations
+JiboSensor_CFLAGS = -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations
 JiboSensor_OBJCFLAGS = -fobjc-arc -fblocks
 JiboSensor_FRAMEWORKS = Foundation CoreFoundation CoreMotion UIKit
 JiboSensor_LDFLAGS = -Wl,-install_name,JiboSensor.dylib
@@ -52,8 +52,8 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 # `ld: framework 'Preferences' not found`。PSListController 运行时在
 # Preferences 进程内，动态查找即可解析，故用 dynamic_lookup。
 BUNDLE_NAME = JBSensorPrefs
-JBSensorPrefs_FILES = prefs/SSRootListController.m src/SSConfig.m
-JBSensorPrefs_CFLAGS = -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations
+JBSensorPrefs_FILES = prefs/SSRootListController.m prefs/SSAppPicker.m src/SSConfig.m
+JBSensorPrefs_CFLAGS = -fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations
 JBSensorPrefs_OBJCFLAGS = -fobjc-arc -fblocks
 JBSensorPrefs_FRAMEWORKS = Foundation UIKit CoreFoundation CoreMotion
 JBSensorPrefs_INSTALL_PATH = /Library/PreferenceBundles
