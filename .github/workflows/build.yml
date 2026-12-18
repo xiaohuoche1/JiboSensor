@@ -54,39 +54,24 @@ jobs:
         run: |
           set -uo pipefail
           rm -rf packages
-          if ! make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0 \
-                 TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/rootless-build.log; then
-            echo "=== build failed, emitting annotations ==="
-            grep -nE "error:|Error |No such file|No rule|undefined|ld: " dist/rootless-build.log \
-              | head -6 | sed 's/%/%25/g' | while IFS= read -r l; do
-                echo "::error::${l:0:380}"
-              done
-            tail -5 dist/rootless-build.log | sed 's/%/%25/g' | while IFS= read -r l; do
-              echo "::notice::TAIL ${l:0:380}"
-            done
-            exit 1
-          fi
+          make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0 \
+               TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/rootless-build.log
+          test ${PIPESTATUS[0]} -eq 0
           DEB=$(ls packages/*.deb)
           python3 scripts/package_verify.py rootless "$DEB" . 2>&1 | tee dist/rootless-verification.log
+          test ${PIPESTATUS[0]} -eq 0
           cp "$DEB" dist/JiboSensor_0.1.0_rootless.deb
 
       - name: 隐根包
         run: |
           set -uo pipefail
           rm -rf packages .theos
-          if ! make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0 \
-                 TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/roothide-build.log; then
-            grep -nE "error:|Error |No such file|No rule|undefined|ld: " dist/roothide-build.log \
-              | head -6 | sed 's/%/%25/g' | while IFS= read -r l; do
-                echo "::error::${l:0:380}"
-              done
-            tail -5 dist/roothide-build.log | sed 's/%/%25/g' | while IFS= read -r l; do
-              echo "::notice::TAIL ${l:0:380}"
-            done
-            exit 1
-          fi
+          make clean package THEOS_PACKAGE_SCHEME=roothide THEOS_PACKAGE_DEBUG=0 \
+               TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/roothide-build.log
+          test ${PIPESTATUS[0]} -eq 0
           DEB=$(ls packages/*.deb)
           python3 scripts/package_verify.py roothide "$DEB" . 2>&1 | tee dist/roothide-verification.log
+          test ${PIPESTATUS[0]} -eq 0
           cp "$DEB" dist/JiboSensor_0.1.0_roothide.deb
 
       - name: 源码归档与真实状态说明
@@ -102,6 +87,23 @@ jobs:
             '未完成：iPhone 真机安装、注入、设置页加载、传感器功能实测。' \
             'CI 全绿不等于设备兼容，也不等于传感器行为已验证。' > dist/STATUS.txt
           (cd dist && shasum -a 256 *.deb *source.zip > SHA256SUMS && cat SHA256SUMS)
+
+      # 失败时把所有日志的真实报错写成 check annotation，便于在 UI 直接看到
+      - name: 失败诊断注解
+        if: failure()
+        run: |
+          echo "=== 收集失败原因 ==="
+          for f in dist/*build.log dist/*verification.log; do
+            [ -f "$f" ] || continue
+            echo "--- $f ---"
+            grep -nE "error:|Error [0-9]|FAIL|No rule|undefined symbol|ld: |fatal error" "$f" \
+              | head -8 | sed 's/%/%25/g' | while IFS= read -r l; do
+                echo "::error file=${f}::${l:0:380}"
+              done
+            tail -6 "$f" | sed 's/%/%25/g' | while IFS= read -r l; do
+              echo "::notice::TAIL ${f}: ${l:0:380}"
+            done
+          done
 
       - uses: actions/upload-artifact@v4
         if: always()
