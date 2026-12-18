@@ -53,11 +53,12 @@ jobs:
       - name: 无根包
         run: |
           set -uo pipefail
-          rm -rf packages
+          rm -rf packages .theos
           make clean package THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_DEBUG=0 \
                TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/rootless-build.log
           RC=${PIPESTATUS[0]}; echo "build_rc=$RC" >> "$GITHUB_ENV"
           test $RC -eq 0 || exit 1
+          grep -E "^\[JiboSensor\] " dist/rootless-build.log || true
           DEB=$(pwd)/$(ls packages/*.deb)
           echo "deb=$DEB"
           python3 scripts/package_verify.py rootless "$DEB" "$(pwd)" 2>&1 | tee dist/rootless-verification.log
@@ -73,6 +74,7 @@ jobs:
                TARGET=iphone:clang:${SDK_VER}:15.0 2>&1 | tee dist/roothide-build.log
           RC=${PIPESTATUS[0]}; echo "build_rc_rh=$RC" >> "$GITHUB_ENV"
           test $RC -eq 0 || exit 1
+          grep -E "^\[JiboSensor\] " dist/roothide-build.log || true
           DEB=$(pwd)/$(ls packages/*.deb)
           echo "deb=$DEB"
           python3 scripts/package_verify.py roothide "$DEB" "$(pwd)" 2>&1 | tee dist/roothide-verification.log
@@ -89,7 +91,8 @@ jobs:
           printf '%s\n' \
             '目标 iOS 15.0-17.3.1 全系列机型。' \
             '已完成：云端 Theos 真实编译、Apple codesign --verify --strict 严格验签、' \
-            'Mach-O 结构/架构/最低版本/依赖/导入符号/字符串静态校验、设置页资源解析校验。' \
+            'Mach-O 结构/架构/最低版本/依赖/导入符号/CodeDirectory(execSegLimit)/PAC 指令静态校验、' \
+            '设置页资源与 PreferenceLoader 绑定校验。' \
             '未完成：iPhone 真机安装、注入、设置页加载、传感器功能实测。' \
             'CI 全绿不等于设备兼容，也不等于传感器行为已验证。' > dist/STATUS.txt
           (cd dist && shasum -a 256 *.deb *source.zip > SHA256SUMS && cat SHA256SUMS)
@@ -104,9 +107,9 @@ jobs:
             for f in dist/*.log; do
               [ -f "$f" ] || continue
               echo "===== $f ($(wc -l < "$f") lines) ====="
-              grep -nE "error:|Error [0-9]|FAIL |No rule|undefined symbol|fatal error|VERIFY" "$f" | head -25
+              grep -nE "error:|Error [0-9]|FAIL |VERIFY|^cd:|^layout|^\[JiboSensor\]" "$f" | head -30
               echo "----- tail -----"
-              tail -8 "$f"
+              tail -6 "$f"
               echo
             done
           } > dist/FAILURE_DIGEST.txt 2>&1
