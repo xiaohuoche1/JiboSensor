@@ -4,22 +4,21 @@
 用法: python3 scripts/package_verify.py <scheme> <deb> <repo-root>
 scheme: rootless | roothide
 
-判定原则（为什么这样定）：
+判定原则：
   * 硬性失败项只放"真正会导致装不上/崩溃/功能全失效"的问题。
-  * 签名校验对象是**可执行文件**（dylib、bundle 内可执行体）。越狱插件的
-    设置 bundle 由 Theos 交付，本身不含 Apple 式 _CodeSignature 资源清单；
-    在 bundle 目录上下文中验签会得到
+  * 签名校验对象是**可执行文件**本身。越狱插件的设置 bundle 由 Theos 交付，
+    不含 Apple 式 _CodeSignature 资源清单；直接在 bundle 目录上下文里验签会得到
       "code has no resources but signature indicates they must be present"
-    这是校验上下文不匹配，不是签名损坏。因此改为：
-      1) 单独对可执行体验签；
-      2) 用自写解析器直接读 CodeDirectory，检查 execSegLimit 等关键字段。
-  * 反过来加严真正致命的结构项：__TEXT initprot 必须含执行位
+    这是校验上下文错配，不是签名损坏。因此把可执行体复制到干净临时目录后
+    再做 codesign --verify --strict。
+  * 反向加严真正致命的结构项：__TEXT initprot 必须含执行位
     （签名无效时 dyld4 会把它降为 r--，构造函数一跑就 SIGBUS）。
 """
 import json
 import os
 import plistlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -47,7 +46,6 @@ class Result:
 
 
 def verify_executable(r, label, path, want_arches=('arm64', 'arm64e')):
-    """对一个可执行 Mach-O 做结构 + 签名校验"""
     info = macho_sig.parse(path)
     r.check('%s 含 arm64 与 arm64e 双切片' % label,
             set(want_arches) <= set(info.keys()), str(list(info.keys())))
@@ -68,10 +66,13 @@ def verify_executable(r, label, path, want_arches=('arm64', 'arm64e')):
                     cd['exec_seg_limit'] > 0, hex(cd['exec_seg_limit']))
             r.check('%s[%s] execSegBase 为 0（__TEXT 起始）' % (label, arch),
                     cd['exec_seg_base'] == 0, hex(cd['exec_seg_base']))
-    rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', path])
+
+    staging = os.path.join(tempfile.mkdtemp(prefix='ssvfy-exe-'), os.path.basename(path))
+    shutil.copy2(path, staging)
+    rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', staging])
     r.check('%s codesign --verify --strict 通过' % label, rc == 0,
             ((err or out).strip().splitlines() or [''])[-1])
-    rc, out, err = run(['codesign', '-dvv', path])
+    rc, out, err = run(['codesign', '-dvv', staging])
     blob = out + err
     m = re.search(r'Identifier=(\S+)', blob)
     r.check('%s 签名标识符可读' % label, rc == 0 and m is not None,
