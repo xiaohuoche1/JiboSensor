@@ -10,6 +10,7 @@
 //  3) 安装前做完整签名校验（方法存在 + 参数个数 + 返回/参数类型编码），
 //     ABI 不符就跳过并计数，不猜地址、不按系统版本硬编码。
 //  4) 设置变更通过 Darwin 通知即时重装；另有 10 秒兜底轮询，防止通知在个别进程丢失。
+//  5) 白名单：appsOnly 打开时，只有被勾选的 App（bundle id 精确匹配）才会屏蔽。
 
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
@@ -202,7 +203,11 @@ static BOOL s_is_springboard(void) {
 static uint32_t s_effective_mask(void) {
     SSConfig c = SSReadConfig();
     if (!c.enabled) return 0;
-    if (s_is_springboard() && !c.springboard) return 0;
+    // SpringBoard 需要独立开关；普通 App 还要过白名单（appsOnly 打开时）
+    if (s_is_springboard()) {
+        return c.springboard ? c.mask : 0;
+    }
+    if (!SSProcessAllowed()) return 0;
     return c.mask;
 }
 
@@ -248,9 +253,9 @@ void SSEnsureInstalled(void) {
             g_installed++;
         }
         s_apply(s_effective_mask());
-        syslog(LOG_NOTICE, "[JiboSensor %s] hooks=%u/%zu missing=%u abi_skipped=%u mask=0x%x",
+        syslog(LOG_NOTICE, "[JiboSensor %s] hooks=%u/%zu missing=%u abi_skipped=%u mask=0x%x app=%s",
                SS_VERSION.UTF8String, g_installed, SS_SPEC_COUNT, g_missing, g_mismatch,
-               s_effective_mask());
+               s_effective_mask(), SSProcessBundleID().UTF8String ?: "?");
     });
 }
 
@@ -268,7 +273,9 @@ void SSReportStatus(void) {
                               @"abi_skipped": @(g_mismatch),
                               @"mask": @(s_effective_mask()),
                               @"version": SS_VERSION,
-                              @"pid": @(getpid()) };
+                              @"pid": @(getpid()),
+                              @"bundle": SSProcessBundleID() ?: @"?",
+                              @"springboard": @(s_is_springboard()) };
     CFPreferencesSetAppValue(CFSTR("Report"),
                              (__bridge CFPropertyListRef)report, d);
     CFPreferencesAppSynchronize(d);
@@ -280,7 +287,8 @@ static void s_on_change(void) {
     uint32_t mask = s_effective_mask();
     uint32_t n = s_apply(mask);
     if (n) {
-        syslog(LOG_NOTICE, "[JiboSensor] mask=0x%x switched=%u", mask, n);
+        syslog(LOG_NOTICE, "[JiboSensor] mask=0x%x switched=%u app=%s", mask, n,
+               SSProcessBundleID().UTF8String ?: "?");
         SSReportStatus();
     }
 }
