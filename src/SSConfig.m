@@ -109,8 +109,12 @@ NSArray *SSReadAppList(void) {
     }
     NSMutableArray *clean = [NSMutableArray array];
     for (id item in out) {
-        if ([item isKindOfClass:NSString.class] && [item length] > 0)
-            [clean addObject:item];
+        // 偏好跨进程共享，可能被外部写入非字符串（数字/布尔）。
+        // 这些项必须丢弃：否则 containsObject: 拿它和 bundle id 比较结果未定义，
+        // 可能让白名单误命中或误拒绝。
+        if (![item isKindOfClass:NSString.class]) continue;
+        if ([item length] == 0) continue;
+        [clean addObject:item];
     }
     return clean;
 }
