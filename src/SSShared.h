@@ -24,9 +24,10 @@ enum {
 };
 
 typedef struct {
-    BOOL     enabled;
-    BOOL     springboard;
-    uint32_t mask;
+    BOOL     enabled;      // 总开关
+    BOOL     springboard;  // 是否同时作用于 SpringBoard
+    BOOL     appsOnly;     // 是否只对白名单里的 App 生效
+    uint32_t mask;         // 被屏蔽的位
 } SSConfig;
 
 SSConfig  SSDefaultConfig(void);
@@ -36,5 +37,13 @@ void      SSNotifyChange(void);
 NSString *SSKeyForBit(uint32_t bit);
 uint32_t  SSBitForKey(NSString *key);
 NSArray  *SSAllBits(void);
+
+// --- 应用白名单 ---
+// 存的是 bundle identifier 字符串数组，键为 ss.apps。
+// 语义：appsOnly 打开时，只有当前进程的 bundle id 在列表里才屏蔽。
+NSArray  *SSReadAppList(void);
+BOOL      SSWriteAppList(NSArray *apps);
+NSString *SSProcessBundleID(void);   // 当前进程的 bundle id（进程内缓存）
+BOOL      SSProcessAllowed(void);    // 白名单判定；未配置/无法识别时按"不生效"处理
 
 #endif
