@@ -121,14 +121,16 @@ jobs:
             '目标 iOS 15.0-17.3.1 全系列机型。' \
             '已完成：云端 Theos 真实编译、Apple codesign --verify --strict 严格验签、' \
             'Mach-O 结构/架构/最低版本/依赖/导入符号/CodeDirectory(execSegLimit)/PAC 指令静态校验、' \
-            '设置页资源与 PreferenceLoader 绑定校验、白名单真值表（真实 Foundation）测试。' \
+            '设置页资源与 PreferenceLoader 绑定校验、白名单真值表（真实 Foundation + UBSan）测试。' \
             '未完成：iPhone 真机安装、注入、设置页加载、应用列表枚举、传感器功能实测。' \
             'CI 全绿不等于设备兼容，也不等于传感器行为已验证。' > dist/STATUS.txt
           (cd dist && shasum -a 256 *.deb *source.zip > SHA256SUMS && cat SHA256SUMS)
 
+      # 注意：grep 无匹配时返回 1，在 set -e 下会中断，所以这里显式用 || true
       - name: 写日志摘要
         if: always()
         run: |
+          set -uo pipefail
           {
             echo "run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT sha=$GITHUB_SHA"
             echo "build_rc=${build_rc:-n/a} verify_rc=${verify_rc:-n/a}"
@@ -136,11 +138,12 @@ jobs:
             for f in dist/*.log dist/*facts.txt dist/*tests.json; do
               [ -f "$f" ] || continue
               echo "===== $f ====="
-              grep -nE "error:|Error [0-9]|FAIL |VERIFY|^cd:|ARCHS=|archs|architecture" "$f" | head -25
+              grep -nE "error:|Error [0-9]|FAIL |VERIFY|^cd:|ARCHS=|archs|architecture" "$f" | head -25 || true
               echo
             done
           } > dist/FAILURE_DIGEST.txt 2>&1
-          cat dist/FAILURE_DIGEST.txt
+          cat dist/FAILURE_DIGEST.txt || true
+          exit 0
 
       - uses: actions/upload-artifact@v4
         if: always()
