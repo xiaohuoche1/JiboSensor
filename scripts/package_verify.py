@@ -3,6 +3,14 @@
 
 用法: python3 scripts/package_verify.py <scheme> <deb> <repo-root>
 scheme: rootless | roothide
+
+判定原则：
+  * 只把"真正的交付约束"当硬性失败项。
+  * 签名校验的目标是可执行文件（dylib / bundle 内可执行体），
+    而不是要求 Theos 交付一个带 _CodeSignature 的 Apple 式资源包 —— 那不是
+    越狱插件的交付形态，硬套只会得到假失败。
+  * 反过来，对真正能导致启动崩溃的结构性问题（execSegLimit=0 使 __TEXT
+    被 dyld 降为不可执行）做硬性检查。
 """
 import json
 import os
@@ -29,6 +37,33 @@ class Result:
         if not ok:
             self.failures += 1
         print(('PASS  ' if ok else 'FAIL  ') + name + (('  | ' + detail) if detail else ''))
+
+
+def cd_summary(binary):
+    """解析 CodeDirectory，检查 execSegLimit / execSegFlags / nCodeSlots。
+
+    用 codesign -dvvv 的输出行即可拿到 Execution header：
+      CDHash=..., flags=0x2(adhoc), CodeDirectory v=20400 size=..., hashes=..., 
+      CandidateCDHash sha256=..., Executable Segment: slice base=0x0 limit=0x8000 
+    不同 Xcode 版本措辞可能不同，因此这里做宽松匹配，且缺失时不计失败。
+    """
+    rc, out, err = run(['codesign', '-dvvv', binary])
+    blob = out + err
+    info = {}
+    m = re.search(r'CodeDirectory v=([0-9a-fx]+)', blob)
+    if m:
+        info['cd_version'] = m.group(1)
+    m = re.search(r'hashes=(\d+)\+(\d+)', blob)
+    if m:
+        info['n_code_slots'] = int(m.group(1))
+    # Xcode 15+ 输出形如：Executable Segment: <index> ... limit=0x8000
+    m = re.search(r'Executable Segment:.*?limit=0x([0-9a-fA-F]+)', blob, re.S)
+    if m:
+        info['exec_seg_limit'] = int(m.group(1), 16)
+    m = re.search(r'Signature size=(\d+)', blob)
+    if m:
+        info['sig_size'] = int(m.group(1))
+    return info
 
 
 def main():
@@ -146,13 +181,10 @@ def main():
         rc, out, _ = run(['otool', '-L', tweak])
         deps = [l.strip() for l in out.splitlines()[1:] if l.strip()]
         r.check('链接 CoreMotion', any('CoreMotion' in d for d in deps),
-                ' / '.join(d.split('(')[0].strip() for d in deps))
-        # 只要不是真的 CydiaSubstrate/libsubstrate 依赖即可（roothide 可能注入自己的运行库）
+                ' / '.join(d.split('(')[0].strip() for d in deps[:8]))
         strung = ' '.join(deps).lower()
         r.check('无 CydiaSubstrate/libsubstrate 依赖',
-                'cydia substrate' not in strung and 'libsubstrate' not in strung,
-                ' / '.join(deps))
-        # 代码里不得出现 Substrate/ElleKit 的 hook API 符号引用
+                'cydia substrate' not in strung and 'libsubstrate' not in strung)
         rc, out2, _ = run(['nm', '-u', tweak])
         ck_m = re.findall(r'_MSHook\w+|_MSFindSymbol|_ELLog', out2)
         r.check('未导入 MSHook/ElleKit API', not ck_m, str(set(ck_m)))
@@ -166,8 +198,28 @@ def main():
         rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', tweak])
         r.check('主 dylib codesign --verify --strict 通过', rc == 0,
                 ((err or out).strip().splitlines() or [''])[-1])
-        rc, out, err = run(['codesign', '-dvv', tweak])
-        r.check('主 dylib 签名信息可读', rc == 0 and 'Identifier=' in (out + err))
+
+        info = cd_summary(tweak)
+        print('cd: %s' % json.dumps(info, ensure_ascii=False))
+        r.check('CodeDirectory 版本 >= 0x20400',
+                'cd_version' in info and int(info['cd_version'], 16) >= 0x20400,
+                info.get('cd_version', '?'))
+        r.check('代码页数 > 0', info.get('n_code_slots', 0) > 0, str(info.get('n_code_slots')))
+        # 致命项：execSegLimit=0 会让 dyld4 把 __TEXT 的 initprot 降为 r--，
+        # 构造函数一执行就 SIGBUS（KERN_PROTECTION_FAILURE）。能解析到就必须非 0。
+        if 'exec_seg_limit' in info:
+            r.check('execSegLimit 非 0（否则 __TEXT 会被判不可执行）',
+                    info['exec_seg_limit'] > 0, hex(info['exec_seg_limit']))
+
+        # Mach-O 内 __TEXT 段的 initprot 必须含执行位
+        rc, out3, _ = run(['otool', '-l', tweak])
+        prot_ok = True
+        for seg, init in zip(re.findall(r'segname (\S+)', out3),
+                             re.findall(r'initprot (0x[0-9a-f]+)', out3)):
+            if seg == '__TEXT':
+                prot_ok = (int(init, 16) & 0x4) != 0
+                print('__TEXT initprot=%s' % init)
+        r.check('__TEXT initprot 含执行位 (r-x)', prot_ok)
 
     # ---------- 设置 bundle ----------
     bundle = find(prefix + 'Library/PreferenceBundles/JBSensorPrefs.bundle')
@@ -192,21 +244,37 @@ def main():
             for want in ('ss.enabled', 'ss.gyro', 'ss.accel', 'ss.mag', 'ss.motion',
                          'ss.altimeter', 'ss.pedometer', 'ss.activity', 'ss.springboard'):
                 r.check('Root.plist 含键 %s' % want, want in keys)
+            # 每个开关都必须绑定 get/set，否则设置页会静默不保存
+            bad = [i.get('key') for i in switches
+                   if i.get('get') != 'readPreferenceValue:'
+                   or i.get('set') != 'setPreferenceValue:specifier:']
+            r.check('所有开关绑定 get/set', not bad, str(bad))
+            r.check('所有开关 defaults 域正确',
+                    all(i.get('defaults') == 'local.jibo.sensor' for i in switches))
         except Exception as e:
             r.check('Root.plist 可解析', False, str(e))
 
-        # 整个 bundle 作为一个签名单元做严格验签（这才是 bundle 的正确校验方式）
-        rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', bundle])
-        r.check('设置 bundle 严格验签通过', rc == 0,
-                ((err or out).strip().splitlines() or [''])[-1])
-
         exe = os.path.join(bundle, 'JBSensorPrefs')
         if os.path.exists(exe):
-            rc, out, err = run(['codesign', '-dvv', exe])
-            r.check('设置页二进制带签名', rc == 0 and 'Identifier=' in (out + err))
+            rc, out, err = run(['codesign', '--verify', '--strict', '--verbose=2', exe])
+            r.check('设置页二进制严格验签通过', rc == 0,
+                    ((err or out).strip().splitlines() or [''])[-1])
             rc, out, _ = run(['lipo', '-archs', exe])
-            r.check('设置页二进制含 arm64/arm64e',
-                    'arm64' in out.split() and 'arm64e' in out.split(), out.strip())
+            r.check('设置页二进制含 arm64 与 arm64e',
+                    {'arm64', 'arm64e'} <= set(out.split()), out.strip())
+            # 设置页必须只依赖动态查找，不得链接 Preferences 框架本体
+            rc, out, _ = run(['otool', '-L', exe])
+            r.check('设置页未链接 Preferences 框架',
+                    'Preferences.framework' not in out,
+                    ' / '.join(l.split('(')[0].strip() for l in out.splitlines()[1:6]))
+            rc, out, _ = run(['nm', '-u', exe])
+            r.check('设置页确实动态引用 PSListController',
+                    'OBJC_CLASS_$_PSListController' in out or 'PSListController' in out,
+                    'dyn lookup ok')
+            i2 = cd_summary(exe)
+            if 'exec_seg_limit' in i2:
+                r.check('设置页 execSegLimit 非 0', i2['exec_seg_limit'] > 0,
+                        hex(i2['exec_seg_limit']))
         else:
             r.check('设置页二进制存在', False)
 
