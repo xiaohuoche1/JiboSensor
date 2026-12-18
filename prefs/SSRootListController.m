@@ -84,6 +84,7 @@ static id ss_read_pref(id self, SEL _cmd, id specifier) {
     SSConfig c = SSReadConfig();
     if ([key isEqualToString:@"ss.enabled"])     return @(c.enabled);
     if ([key isEqualToString:@"ss.springboard"]) return @(c.springboard);
+    if ([key isEqualToString:@"ss.appsOnly"])    return @(c.appsOnly);
     uint32_t bit = SSBitForKey(key);
     if (bit) return @((c.mask & bit) != 0);
     return nil;
@@ -116,6 +117,40 @@ static void ss_fail(id self, SEL _cmd, NSString *why) {
 }
 
 // ------------------------------------------------------------------ 动作
+// 由 SSAppPicker.m 在运行时注册；这里只按名字取类，不做静态依赖
+static void ss_pick_apps(id self, SEL _cmd) {
+    (void)_cmd;
+    UIViewController *owner = (UIViewController *)self;
+    Class picker = NSClassFromString(@"SSAppPickerController");
+    if (!picker) {
+        ss_show(self, @"选择页未就绪",
+                @"应用选择模块没有加载成功。这通常意味着 bundle 里的可执行体缺失；请重新安装插件后重试。");
+        return;
+    }
+    UIViewController *vc = [[picker alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    [owner presentViewController:nav animated:YES completion:nil];
+}
+
+static void ss_apps_summary(id self, SEL _cmd) {
+    (void)_cmd;
+    SSConfig c = SSReadConfig();
+    NSArray *apps = SSReadAppList();
+    if (!c.appsOnly) {
+        ss_show(self, @"当前为全部应用生效",
+                @"「只对选中应用生效」处于关闭状态，所有已注入的 App 都会被屏蔽。\n\n打开该开关后，只有你在「选择生效的应用」里勾选的 App 才会被屏蔽。");
+        return;
+    }
+    if (apps.count == 0) {
+        ss_show(self, @"白名单为空",
+                @"「只对选中应用生效」已打开，但还没有勾选任何 App。\n\n此时不会屏蔽任何应用（按安全侧处理）。请进入「选择生效的应用」勾选。");
+        return;
+    }
+    ss_show(self, [NSString stringWithFormat:@"已选中 %lu 个应用",
+                   (unsigned long)apps.count],
+            [apps componentsJoinedByString:@"\n"]);
+}
+
 static void ss_diagnose(id self, SEL _cmd) {
     (void)_cmd;
     NSDictionary *r = SSReadReport();
@@ -127,12 +162,15 @@ static void ss_diagnose(id self, SEL _cmd) {
     SSConfig c = SSReadConfig();
     NSNumber *mask = r[@"mask"];
     NSString *m = [NSString stringWithFormat:
-        @"版本：%@\n进程 PID：%@\n已安装 Hook：%@ / %@\n缺失接口：%@\nABI 不符跳过：%@\n当前生效屏蔽位：0x%x\n\n总开关：%@\nSpringBoard：%@",
-        r[@"version"] ?: @"?", r[@"pid"] ?: @"?",
+        @"版本：%@\n进程：%@ (PID %@)\n已安装 Hook：%@ / %@\n缺失接口：%@\nABI 不符跳过：%@\n当前生效屏蔽位：0x%x\n\n总开关：%@\n白名单模式：%@\nSpringBoard：%@",
+        r[@"version"] ?: @"?",
+        r[@"bundle"] ?: @"?",
+        r[@"pid"] ?: @"?",
         r[@"installed"] ?: @"?", r[@"total"] ?: @"?",
         r[@"missing"] ?: @"?", r[@"abi_skipped"] ?: @"?",
         mask ? mask.unsignedIntValue : 0u,
         c.enabled ? @"开" : @"关",
+        c.appsOnly ? @"开" : @"关",
         c.springboard ? @"开" : @"关"];
     ss_show(self, @"最近一次加载报告", m);
 }
@@ -140,14 +178,14 @@ static void ss_diagnose(id self, SEL _cmd) {
 static void ss_about(id self, SEL _cmd) {
     (void)_cmd;
     ss_show(self, @"季伯传感器 · 0.1.0",
-            @"按进程屏蔽 CoreMotion 公共接口。\n\n• 总开关关闭时全部放行\n• 分项决定屏蔽哪些传感器\n• SpringBoard 默认不动，避免影响屏幕旋转与手势\n• 只影响注入到的进程，不切断硬件供电\n\n不在范围：私有/底层传感器调用、WKWebView 独立进程、ARKit、事先缓存的原 IMP。");
+            @"按进程屏蔽 CoreMotion 公共接口。\n\n• 总开关关闭时全部放行\n• 分项决定屏蔽哪些传感器\n• 可只对选中的应用生效（按 Bundle ID 精确匹配）\n• SpringBoard 默认不动，避免影响屏幕旋转与手势\n• 只影响注入到的进程，不切断硬件供电\n\n不在范围：私有/底层传感器调用、WKWebView 独立进程、ARKit、事先缓存的原 IMP。");
 }
 
 static void ss_reset(id self, SEL _cmd) {
     (void)_cmd;
     UIViewController *owner = (UIViewController *)self;
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"恢复默认？"
-        message:@"总开关关闭、全部分项恢复为屏蔽状态、SpringBoard 开关关闭。不会改动其他插件或系统设置。"
+        message:@"总开关关闭、全部分项恢复为屏蔽状态、白名单模式关闭、SpringBoard 开关关闭。应用名单保留，不会改动其他插件或系统设置。"
         preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak __typeof(owner) weakOwner = owner;
@@ -159,6 +197,8 @@ static void ss_reset(id self, SEL _cmd) {
                                  (__bridge CFPropertyListRef)@(d.enabled), CFSTR(SS_DOMAIN));
         CFPreferencesSetAppValue(CFSTR("ss.springboard"),
                                  (__bridge CFPropertyListRef)@(d.springboard), CFSTR(SS_DOMAIN));
+        CFPreferencesSetAppValue(CFSTR("ss.appsOnly"),
+                                 (__bridge CFPropertyListRef)@(d.appsOnly), CFSTR(SS_DOMAIN));
         for (NSNumber *b in SSAllBits()) {
             NSString *k = SSKeyForBit(b.unsignedIntValue);
             if (!k) continue;
@@ -209,14 +249,16 @@ static void ss_register_prefs_page(void) {
         if (vwa) g_viewWillAppearOrig = method_getImplementation(vwa);
 
         struct { const char *sel; IMP imp; const char *types; } methods[] = {
-            {"specifiers",                    (IMP)ss_specifiers,  "@@:"},
-            {"bundle",                        (IMP)ss_bundle,      "@@:"},
-            {"readPreferenceValue:",          (IMP)ss_read_pref,   "@@:@"},
-            {"setPreferenceValue:specifier:", (IMP)ss_set_pref,    "v@:@@@"},
-            {"diagnose",                      (IMP)ss_diagnose,    "v@:"},
-            {"about",                         (IMP)ss_about,       "v@:"},
-            {"resetSettings",                 (IMP)ss_reset,       "v@:"},
-            {"fail:",                         (IMP)ss_fail,        "v@:@"},
+            {"specifiers",                    (IMP)ss_specifiers,    "@@:"},
+            {"bundle",                        (IMP)ss_bundle,        "@@:"},
+            {"readPreferenceValue:",          (IMP)ss_read_pref,     "@@:@"},
+            {"setPreferenceValue:specifier:", (IMP)ss_set_pref,      "v@:@@@"},
+            {"pickApps",                      (IMP)ss_pick_apps,     "v@:"},
+            {"appsSummary",                   (IMP)ss_apps_summary,  "v@:"},
+            {"diagnose",                      (IMP)ss_diagnose,      "v@:"},
+            {"about",                         (IMP)ss_about,         "v@:"},
+            {"resetSettings",                 (IMP)ss_reset,         "v@:"},
+            {"fail:",                         (IMP)ss_fail,          "v@:@"},
         };
         for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); ++i) {
             class_addMethod(cls, sel_registerName(methods[i].sel),
