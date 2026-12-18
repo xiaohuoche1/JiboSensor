@@ -1,11 +1,28 @@
 // SSRootListController.m — 设置页
 // 负责：总开关、分项开关、SpringBoard 开关、实时状态诊断、恢复默认。
 // 所有写入都经过"写后读回校验"，确认失败会明确提示，不把页面显示当生效证明。
-#import <Preferences/PSListController.h>
-#import <Preferences/PSSpecifier.h>
-#import <UIKit/UIKit.h>
+//
+// 关键构建约束：不链接 Preferences 框架。
+// RootHide Theos 不提供 Preferences.framework 的 stub，链接会直接报
+// `ld: framework 'Preferences' not found`。PSListController 实际运行在
+// Preferences 进程里，类符号可由动态查找在运行时解析，因此：
+//   1) 只用本地前置声明，不 import 私有头；
+//   2) 不访问父类 ivar（_specifiers 等），避免假声明的 ivar 偏移错位；
+//   3) Makefile 不设 PRIVATE_FRAMEWORKS，改为 -undefined dynamic_lookup。
+#import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <UIKit/UIKit.h>
 #import "SSShared.h"
+
+// ---- Preferences 私有类的本地前置声明（只声明用到的部分）----
+@interface PSListController : UIViewController
+- (NSArray *)loadSpecifiersFromPlistName:(NSString *)name target:(id)target;
+- (void)reloadSpecifiers;
+@end
+
+@interface PSSpecifier : NSObject
+- (id)propertyForKey:(NSString *)key;
+@end
 
 @interface SSRootListController : PSListController
 @end
@@ -21,9 +38,9 @@ static NSDictionary *SSReadReport(void) {
 
 @implementation SSRootListController
 
+// 不缓存到父类 ivar，每次构建新的 specifier 列表
 - (NSArray *)specifiers {
-    if (!_specifiers) _specifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
-    return _specifiers;
+    return [self loadSpecifiersFromPlistName:@"Root" target:self];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -85,12 +102,13 @@ static NSDictionary *SSReadReport(void) {
         return;
     }
     SSConfig c = SSReadConfig();
+    NSNumber *mask = r[@"mask"];
     NSString *m = [NSString stringWithFormat:
         @"版本：%@\n进程 PID：%@\n已安装 Hook：%@ / %@\n缺失接口：%@\nABI 不符跳过：%@\n当前生效屏蔽位：0x%x\n\n总开关：%@\nSpringBoard：%@",
         r[@"version"] ?: @"?", r[@"pid"] ?: @"?",
         r[@"installed"] ?: @"?", r[@"total"] ?: @"?",
         r[@"missing"] ?: @"?", r[@"abi_skipped"] ?: @"?",
-        [r[@"mask"] unsignedIntValue],
+        mask ? mask.unsignedIntValue : 0u,
         c.enabled ? @"开" : @"关",
         c.springboard ? @"开" : @"关"];
     [self showTitle:@"最近一次加载报告" message:m];
@@ -101,18 +119,26 @@ static NSDictionary *SSReadReport(void) {
         message:@"总开关关闭、全部分项恢复为屏蔽状态、SpringBoard 开关关闭。不会改动其他插件或系统设置。"
         preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak SSRootListController *weakSelf = self;
     [a addAction:[UIAlertAction actionWithTitle:@"恢复" style:UIAlertActionStyleDestructive
                                        handler:^(UIAlertAction *x) {
         SSConfig d = SSDefaultConfig();
-        CFPreferencesSetAppValue(CFSTR("ss.enabled"), (__bridge CFPropertyListRef)@(d.enabled), CFSTR(SS_DOMAIN));
-        CFPreferencesSetAppValue(CFSTR("ss.springboard"), (__bridge CFPropertyListRef)@(d.springboard), CFSTR(SS_DOMAIN));
-        for (NSNumber *b in SSAllBits())
-            CFPreferencesSetAppValue((__bridge CFStringRef)SSKeyForBit(b.unsignedIntValue),
+        CFPreferencesSetAppValue(CFSTR("ss.enabled"),
+                                 (__bridge CFPropertyListRef)@(d.enabled), CFSTR(SS_DOMAIN));
+        CFPreferencesSetAppValue(CFSTR("ss.springboard"),
+                                 (__bridge CFPropertyListRef)@(d.springboard), CFSTR(SS_DOMAIN));
+        for (NSNumber *b in SSAllBits()) {
+            NSString *k = SSKeyForBit(b.unsignedIntValue);
+            if (!k) continue;
+            CFPreferencesSetAppValue((__bridge CFStringRef)k,
                                      (__bridge CFPropertyListRef)@(YES), CFSTR(SS_DOMAIN));
+        }
         BOOL ok = CFPreferencesAppSynchronize(CFSTR(SS_DOMAIN));
         SSNotifyChange();
-        [self reloadSpecifiers];
-        [self showTitle:ok ? @"已恢复默认" : @"同步失败"
+        SSRootListController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf reloadSpecifiers];
+        [strongSelf showTitle:ok ? @"已恢复默认" : @"同步失败"
                 message:ok ? @"默认值已写入并广播；已运行的 App 会在下一次读写传感器时生效。"
                            : @"写入未能确认，请重新进入设置检查。"];
     }]];
