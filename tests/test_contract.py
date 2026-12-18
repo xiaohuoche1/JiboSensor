@@ -75,11 +75,12 @@ ck('反查映射与正查一致', len(rev) == len(keymap), str(rev))
 root = plistlib.load(open(os.path.join(ROOT, 'prefs', 'Resources', 'Root.plist'), 'rb'))
 switch_keys = [i['key'] for i in root['items']
                if i.get('cell') == 'PSSwitchCell' and 'key' in i]
-ck('设置页开关 9 个', len(switch_keys) == 9, str(switch_keys))
+ck('设置页开关 10 个', len(switch_keys) == 10, str(switch_keys))
 for k in switch_keys:
-    if k in ('ss.enabled', 'ss.springboard'):
+    if k in ('ss.enabled', 'ss.springboard', 'ss.appsOnly'):
         continue
     ck('设置页键 %s 在代码中可达' % k, k in keymap.values())
+ck('白名单开关由 SSReadConfig 提供', 'c.appsOnly = ss_read_bool("ss.appsOnly"' in cfg)
 
 for b, k in keymap.items():
     ck('位 %s 对应开关 %s 存在' % (b, k), k in switch_keys)
@@ -107,7 +108,13 @@ ck('安装前调用校验', 'if (!s_sig_ok(m, s)) { g_mismatch++; continue; }' i
 ck('原 IMP 单独保存', 'g_slots[i].orig = method_getImplementation(m);' in tweak)
 ck('状态未变不重装', 'if (sl->current == want) continue;' in tweak)
 ck('SpringBoard 受独立开关控制',
-   'if (s_is_springboard() && !c.springboard) return 0;' in tweak)
+   'return c.springboard ? c.mask : 0;' in tweak)
+ck('普通 App 受白名单控制', 'if (!SSProcessAllowed()) return 0;' in tweak)
+ck('配置层有白名单开关 ss.appsOnly', 'ss.appsOnly' in cfg)
+ck('白名单按 bundle id 精确匹配',
+   'return bid != nil && [apps containsObject:bid];' in cfg)
+ck('白名单为空时不生效（fail-safe）',
+   'if (apps.count == 0) return NO;' in cfg)
 ck('无转发 trampoline 宏残留', 'DEF_GATE_' not in tweak)
 
 # ---------- 设置页类名一致 ----------
@@ -127,6 +134,11 @@ ck('ivar 读不到时回退关联对象',
    'objc_setAssociatedObject(self, &g_rows_fallback' in prefs_m)
 ck('动作方法与 Root.plist 一致',
    all(('"%s"' % a) in prefs_m for a in ('diagnose', 'about', 'resetSettings')))
+
+picker_m = read('prefs', 'SSAppPicker.m')
+ck('应用选择器页已注册', 'SSAppPickerController' in picker_m)
+ck('选择器写回白名单', 'SSWriteAppList(apps)' in picker_m)
+ck('设置页能唤起选择器', 'NSClassFromString(@"SSAppPickerController")' in prefs_m)
 
 loader = plistlib.load(open(os.path.join(ROOT, 'layout', 'Library', 'PreferenceLoader',
                                          'Preferences', 'JiboSensor.plist'), 'rb'))
