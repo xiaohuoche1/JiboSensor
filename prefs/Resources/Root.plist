@@ -178,6 +178,46 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>应用范围</string>
+			<key>footerText</key>
+			<string>打开下面开关后，只有被勾选的 App 会被屏蔽；其余应用完全不受影响。名单按 Bundle ID 精确匹配。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>只对选中应用生效</string>
+			<key>key</key>
+			<string>ss.appsOnly</string>
+			<key>defaults</key>
+			<string>local.jibo.sensor</string>
+			<key>default</key>
+			<false/>
+			<key>get</key>
+			<string>readPreferenceValue:</string>
+			<key>set</key>
+			<string>setPreferenceValue:specifier:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>选择生效的应用</string>
+			<key>action</key>
+			<string>pickApps</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>查看当前选中的数量</string>
+			<key>action</key>
+			<string>appsSummary</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>诊断与恢复</string>
 			<key>footerText</key>
 			<string>报告中"已安装 Hook"只说明方法替换成功，不是功能效果证明。ABI 不符的接口会被跳过并计数，不会被强制替换。</string>
