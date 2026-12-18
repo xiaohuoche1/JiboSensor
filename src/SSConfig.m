@@ -107,13 +107,16 @@ NSArray *SSReadAppList(void) {
         if (t == CFArrayGetTypeID()) out = CFBridgingRelease(v);   // 转移所有权
         else CFRelease(v);
     }
+    // 偏好跨进程共享，可能被外部写入非字符串（数字/布尔）或重复项。
+    // 读取侧也必须做同样的清洗：写入侧去重只保证"我们写进去的干净"，
+    // 不能保证磁盘上的内容干净（别的插件/工具可能改过）。
     NSMutableArray *clean = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
     for (id item in out) {
-        // 偏好跨进程共享，可能被外部写入非字符串（数字/布尔）。
-        // 这些项必须丢弃：否则 containsObject: 拿它和 bundle id 比较结果未定义，
-        // 可能让白名单误命中或误拒绝。
         if (![item isKindOfClass:NSString.class]) continue;
         if ([item length] == 0) continue;
+        if ([seen containsObject:item]) continue;
+        [seen addObject:item];
         [clean addObject:item];
     }
     return clean;
